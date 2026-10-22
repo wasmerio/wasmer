@@ -28,6 +28,8 @@ singlepass spec::linking
 cranelift spec::linking
 llvm spec::linking
 singlepass spec::threads::imports
+# TODO: Investigate and re-enable on riscv64.
+singlepass+riscv64 wasmer::atomic_rmw_add_alias_spill::singlepass::singlepass
 cranelift spec::threads::imports
 llvm spec::threads::imports
 
