@@ -814,7 +814,16 @@ impl MachineRiscv {
         let mut gprs = vec![];
         let src1 = self.location_to_fpr(sz, src1, &mut temps, ImmType::None, true)?;
         let src2 = self.location_to_fpr(sz, src2, &mut temps, allow_imm, true)?;
-        let dest = self.location_to_fpr(sz, dst, &mut temps, ImmType::None, false)?;
+        let dest = if return_nan_if_present {
+            // The destination may alias either input, which must survive the NaN checks.
+            let tmp = self.acquire_temp_simd().ok_or_else(|| {
+                CompileError::Codegen("singlepass cannot acquire temp fpr".to_owned())
+            })?;
+            temps.push(tmp);
+            Location::SIMD(tmp)
+        } else {
+            self.location_to_fpr(sz, dst, &mut temps, ImmType::None, false)?
+        };
 
         let label_after = self.get_label();
         if return_nan_if_present {
@@ -1805,17 +1814,21 @@ impl MachineRiscv {
         let tmp = self.acquire_temp_gpr().ok_or_else(|| {
             CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
         })?;
-
         let loc = self.location_to_fpr(size, loc, &mut fprs, ImmType::None, true)?;
+        // Note we allocate an extra register as `loc` can point to a same register as `ret`.
+        let input = self.acquire_temp_simd().ok_or_else(|| {
+            CompileError::Codegen("singlepass cannot acquire temp fpr".to_owned())
+        })?;
+        fprs.push(input);
+        self.assembler.emit_mov(size, loc, Location::SIMD(input))?;
+        let loc = Location::SIMD(input);
+
         let dest = self.location_to_fpr(size, ret, &mut fprs, ImmType::None, false)?;
 
         let cond = self.acquire_temp_gpr().ok_or_else(|| {
             CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
         })?;
         let tmp1 = self.acquire_temp_simd().ok_or_else(|| {
-            CompileError::Codegen("singlepass cannot acquire temp fpr".to_owned())
-        })?;
-        let tmp2 = self.acquire_temp_simd().ok_or_else(|| {
             CompileError::Codegen("singlepass cannot acquire temp fpr".to_owned())
         })?;
 
@@ -1846,19 +1859,19 @@ impl MachineRiscv {
                 .emit_mov_imm(Location::GPR(cond), 0x4330000000000000)?;
             self.assembler
                 .emit_mov(Size::S64, Location::GPR(cond), Location::SIMD(tmp1))?;
-            self.f64_abs(loc, Location::SIMD(tmp2))?;
+            self.f64_abs(loc, dest)?;
         } else {
             assert!(size == Size::S32);
             self.assembler
                 .emit_mov_imm(Location::GPR(cond), 0x4b000000)?;
             self.assembler
                 .emit_mov(Size::S32, Location::GPR(cond), Location::SIMD(tmp1))?;
-            self.f32_abs(loc, Location::SIMD(tmp2))?;
+            self.f32_abs(loc, dest)?;
         }
         self.emit_relaxed_fcmp(
             Condition::Lt,
             size,
-            Location::SIMD(tmp2),
+            dest,
             Location::SIMD(tmp1),
             Location::GPR(cond),
         )?;
@@ -1883,7 +1896,6 @@ impl MachineRiscv {
         self.release_gpr(tmp);
         self.release_gpr(cond);
         self.release_simd(tmp1);
-        self.release_simd(tmp2);
         Ok(())
     }
 
@@ -2034,7 +2046,7 @@ impl Machine for MachineRiscv {
 
     fn pick_temp_simd(&self) -> Option<FPR> {
         use FPR::*;
-        static REGS: &[FPR] = &[F28, F29, F31];
+        static REGS: &[FPR] = &[F28, F29, F30, F31];
         for r in REGS {
             if !self.used_fp_contains(r) {
                 return Some(*r);
