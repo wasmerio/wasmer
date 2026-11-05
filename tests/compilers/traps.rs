@@ -1,8 +1,73 @@
 use anyhow::Result;
 use std::panic::{self, AssertUnwindSafe};
 use wasmer::*;
+use wasmer_types::TrapCode;
 
 use crate::Compiler;
+
+#[compiler_test(traps)]
+fn test_zero_page_memory_access(config: crate::Config) -> Result<()> {
+    let mut store = config.store();
+    for imported in [false, true] {
+        for (load, store_op, width) in [
+            ("i64.load8_u", "i64.store8", 1),
+            ("i64.load16_u", "i64.store16", 2),
+            ("i64.load32_u", "i64.store32", 4),
+            ("i64.load", "i64.store", 8),
+        ] {
+            let memory_decl = if imported {
+                r#"(import "env" "memory" (memory 0 1)) (export "memory" (memory 0))"#
+            } else {
+                r#"(memory (export "memory") 0 1)"#
+            };
+            let wat = format!(
+                r#"(module
+                    {memory_decl}
+                    (func (export "load") (param i32) (result i64)
+                        ({load} (local.get 0)))
+                    (func (export "store") (param i32)
+                        ({store_op} (local.get 0) (i64.const 42))))"#
+            );
+            let module = Module::new(&store, wat)?;
+            let imports = if imported {
+                let memory = Memory::new(&mut store, MemoryType::new(0, Some(1), false))?;
+                imports! { "env" => { "memory" => memory } }
+            } else {
+                imports! {}
+            };
+            let instance = Instance::new(&mut store, &module, &imports)?;
+            let memory = instance.exports.get_memory("memory")?;
+            let load = instance.exports.get_function("load")?;
+            let store_func = instance.exports.get_function("store")?;
+            assert_eq!(memory.size(&store), Pages(0));
+            for address in [0, 65535, 65536, 0x4000_0000, -1] {
+                for function in [load, store_func] {
+                    let error = function
+                        .call(&mut store, &[Value::I32(address)])
+                        .expect_err("zero-page memory access must trap");
+                    assert_eq!(error.to_trap(), Some(TrapCode::HeapAccessOutOfBounds));
+                }
+            }
+
+            assert_eq!(memory.grow(&mut store, 1)?, Pages(0));
+            let last_valid_address = WASM_PAGE_SIZE as i32 - width;
+            for address in [0, last_valid_address] {
+                store_func.call(&mut store, &[Value::I32(address)])?;
+                assert_eq!(
+                    load.call(&mut store, &[Value::I32(address)])?[0],
+                    Value::I64(42)
+                );
+            }
+            for function in [load, store_func] {
+                let error = function
+                    .call(&mut store, &[Value::I32(last_valid_address + 1)])
+                    .expect_err("access past the last valid address must trap");
+                assert_eq!(error.to_trap(), Some(TrapCode::HeapAccessOutOfBounds));
+            }
+        }
+    }
+    Ok(())
+}
 
 #[compiler_test(traps)]
 fn test_trap_return(config: crate::Config) -> Result<()> {
