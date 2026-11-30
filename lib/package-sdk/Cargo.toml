@@ -11,9 +11,9 @@ version.workspace = true
 readme = "README.md"
 
 [dependencies]
-wasmer-backend-api = { path = "../backend-api", version = "=0.705.0" }
-wasmer-config = { path = "../config", version = "=0.705.0" }
-wasmer-package = { path = "../package", version = "=0.705.0", features = [
+wasmer-backend-api = { path = "../backend-api", version = "=0.706.0-rc.1" }
+wasmer-config = { path = "../config", version = "=0.706.0-rc.1" }
+wasmer-package = { path = "../package", version = "=0.706.0-rc.1", features = [
   "authoring",
 ] }
 

@@ -1,6 +1,6 @@
 [Setup]
 AppName=Wasmer
-AppVersion=7.5.0
+AppVersion=7.6.0-rc.1
 DefaultDirName={pf}\Wasmer
 DefaultGroupName=Wasmer
 Compression=lzma2
