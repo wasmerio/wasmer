@@ -6,6 +6,124 @@
 
 ## **Unreleased**
 
+## 7.6.0-rc.1 - 30/11/2026
+
+## Added
+
+  - [#7218](https://github.com/wasmerio/wasmer/pull/7218) fix(Singlepass+aarch64): address correctness with reused operand (#58)
+  - [#7216](https://github.com/wasmerio/wasmer/pull/7216) fix(deps): address cargo-deny issues
+  - [#7186](https://github.com/wasmerio/wasmer/pull/7186) fix(cargo): address: unused workspace dependency
+  - [#7152](https://github.com/wasmerio/wasmer/pull/7152) feat: add host_guest benchmark
+  - [#7139](https://github.com/wasmerio/wasmer/pull/7139) chore: address clippy warnings
+  - [#65](https://github.com/wasmerio/wasmer/pull/65) Add emscripten nullfunc_v
+  - [#7087](https://github.com/wasmerio/wasmer/pull/7087) fix(Singlepass): add missing loop NaN canonicalization
+  - [#7093](https://github.com/wasmerio/wasmer/pull/7093) chore:add release-debug Cargo profile
+  - [#7069](https://github.com/wasmerio/wasmer/pull/7069) fix(Singlepass): add missing NaN canonicalizations
+  - [#7071](https://github.com/wasmerio/wasmer/pull/7071) feat(wasix): add pluggable package and registry query caches
+
+## Changed
+
+  - [#7121](https://github.com/wasmerio/wasmer/pull/7121) feat: make Exports as Arc<Exports>
+  - [#7200](https://github.com/wasmerio/wasmer/pull/7200) refactor(v8): track function ownership in Rust and restore shared JSPI tests
+  - [#7199](https://github.com/wasmerio/wasmer/pull/7199) feat(v8): prototype typed suspending imports and promising exports
+  - [#7197](https://github.com/wasmerio/wasmer/pull/7197) Compare binding the V8 JSPI suspension import at instantiation
+  - [#7193](https://github.com/wasmerio/wasmer/pull/7193) Revert "feat(Cranelift): support tail-call WA extension (#7185)"
+  - [#7185](https://github.com/wasmerio/wasmer/pull/7185) feat(Cranelift): support tail-call WA extension
+  - [#7188](https://github.com/wasmerio/wasmer/pull/7188) chore: enable stack probe tests
+  - [#7187](https://github.com/wasmerio/wasmer/pull/7187) chore: bump crates with new SemVer releases
+  - [#7165](https://github.com/wasmerio/wasmer/pull/7165) feat(is_interrupted): speed up
+  - [#7168](https://github.com/wasmerio/wasmer/pull/7168) chore: use f32/f64.round_ties_even
+  - [#7166](https://github.com/wasmerio/wasmer/pull/7166) Revert "deps(v8): update dependency"
+  - [#7154](https://github.com/wasmerio/wasmer/pull/7154) deps(v8): update dependency
+  - [#7158](https://github.com/wasmerio/wasmer/pull/7158) build: use released `xwin` crate for Windows SDK installation
+  - [#7142](https://github.com/wasmerio/wasmer/pull/7142) perf(cranelift): avoid runtime calls for non-shared memory.size
+  - [#7151](https://github.com/wasmerio/wasmer/pull/7151) feat!(api): replace the OnCalledAction store hook with per-call CallWrapper
+  - [#7141](https://github.com/wasmerio/wasmer/pull/7141) chore(V8): revert complicated download cache for V8 binaries
+  - [#7140](https://github.com/wasmerio/wasmer/pull/7140) deps: stop using pin-utils, use futures
+  - [#7138](https://github.com/wasmerio/wasmer/pull/7138) feat!: drop argus crate
+  - [#7137](https://github.com/wasmerio/wasmer/pull/7137) feat!: drop wai-bindgen-wasmer legacy crate
+  - [#7136](https://github.com/wasmerio/wasmer/pull/7136) feat!: drop sys-utils crate
+  - [#7135](https://github.com/wasmerio/wasmer/pull/7135) ci(docs): stop publishing cargo docs to GitHub Pages
+  - [#7132](https://github.com/wasmerio/wasmer/pull/7132) deps: update Wasm-related crates
+  - [#66](https://github.com/wasmerio/wasmer/pull/66) Remove cranestation submodule
+  - [#7096](https://github.com/wasmerio/wasmer/pull/7096) feat(macOS): support experimental Artifact
+  - [#6998](https://github.com/wasmerio/wasmer/pull/6998) feat(middlewares): expose Metering global indexes
+  - [#6986](https://github.com/wasmerio/wasmer/pull/6986) test(wasix): cover ephemeral symlink metadata
+  - [#7124](https://github.com/wasmerio/wasmer/pull/7124) chore(Singlepass): remove explicit register listing (was bug in dynasm)
+  - [#7120](https://github.com/wasmerio/wasmer/pull/7120) feat: limit memory usage of BinaryPackage
+  - [#7118](https://github.com/wasmerio/wasmer/pull/7118) deps(Cranelift): bump to 0.136.4
+  - [#6931](https://github.com/wasmerio/wasmer/pull/6931) deps(LLVM): bump to 23.1
+  - [#7115](https://github.com/wasmerio/wasmer/pull/7115) deps: drop installation of mold
+  - [#7110](https://github.com/wasmerio/wasmer/pull/7110) deps: update wasm-tools related crates
+  - [#7103](https://github.com/wasmerio/wasmer/pull/7103) cicd: Remove restore-keys (fallback) to reduce diskspace pressure
+  - [#7102](https://github.com/wasmerio/wasmer/pull/7102) deps(rustls): RUSTSEC-2026-0347
+  - [#7101](https://github.com/wasmerio/wasmer/pull/7101) cicd(SRE-1826): Replace depot-macos-14 with macos-15
+  - [#7098](https://github.com/wasmerio/wasmer/pull/7098) deps: replace serde_yaml with yaml_serde
+  - [#7095](https://github.com/wasmerio/wasmer/pull/7095) feat!: skip file_system_memory_footprint calculation
+  - [#7089](https://github.com/wasmerio/wasmer/pull/7089) feat(mem): align MemoryStyle::Static to a multiple of huge page
+  - [#7073](https://github.com/wasmerio/wasmer/pull/7073) chore(nix): refresh Rust overlay and Crane
+  - [#6958](https://github.com/wasmerio/wasmer/pull/6958) Improve WASIX command execution compatibility
+  - [#6957](https://github.com/wasmerio/wasmer/pull/6957) Modularize package execution and caches
+  - [#7070](https://github.com/wasmerio/wasmer/pull/7070) test(wasix): cover CLOEXEC from socketpair() and F_SETFD
+
+## Fixed
+
+  - [#7223](https://github.com/wasmerio/wasmer/pull/7223) fix(Singlepass+riscv64): fix min/max floating-point operations (#62)
+  - [#7222](https://github.com/wasmerio/wasmer/pull/7222) fix(Singlepass,x86_64): fix wrong boundary check for zero-sizes memory
+  - [#7221](https://github.com/wasmerio/wasmer/pull/7221) fix(Singlepass+riscv64): fix f32 NaN-boxing for globals/loop inputs
+  - [#7220](https://github.com/wasmerio/wasmer/pull/7220) fix(Singlepass+riscv): fix emission of various atomic operations
+  - [#7219](https://github.com/wasmerio/wasmer/pull/7219) fix(Singlepass+aarch64): fix return value NaN canonicalization
+  - [#7215](https://github.com/wasmerio/wasmer/pull/7215) fix(Singlepass): fix clz/ctz for non-LZCNT CPUs
+  - [#7214](https://github.com/wasmerio/wasmer/pull/7214) fix(Singlepass): fix emission of various atomic ops
+  - [#7213](https://github.com/wasmerio/wasmer/pull/7213) fix(Singlepass): generalize stack probe mechanism
+  - [#7217](https://github.com/wasmerio/wasmer/pull/7217) fix(cargo-wasix): use a known debug value
+  - [#7204](https://github.com/wasmerio/wasmer/pull/7204) fix(api): close the soundness holes left in #7183
+  - [#7122](https://github.com/wasmerio/wasmer/pull/7122) fix(api): keep the typed error of a host function in JS
+  - [#7184](https://github.com/wasmerio/wasmer/pull/7184) fix(Singlepass): fix emission of SSE instructions
+  - [#7171](https://github.com/wasmerio/wasmer/pull/7171) fix(wasix): use a monotonic browser clock
+  - [#7160](https://github.com/wasmerio/wasmer/pull/7160) fix(cicd): Swap runners back to u22 (from u24)
+  - [#7159](https://github.com/wasmerio/wasmer/pull/7159) fix(fuzz): enable sanitizer feature
+  - [#7126](https://github.com/wasmerio/wasmer/pull/7126) fix(wasix): stop using `rusty_pool` for Thread spawning
+  - [#7156](https://github.com/wasmerio/wasmer/pull/7156) fix(cranelift): use RawValue slots for exception payloads
+  - [#7149](https://github.com/wasmerio/wasmer/pull/7149) fix(wasix): read web HTTP bodies into one presized buffer
+  - [#7148](https://github.com/wasmerio/wasmer/pull/7148) fix(js): let modules keep owned binaries instead of copying them
+  - [#7134](https://github.com/wasmerio/wasmer/pull/7134) fix(build): include c++ library after v8prefixed
+  - [#7133](https://github.com/wasmerio/wasmer/pull/7133) fix(Table): sync correctly embedded VMContext table (#41)
+  - [#7131](https://github.com/wasmerio/wasmer/pull/7131) fix(LLVM): correctly pass m0 param for direct and indirect calls
+  - [#7130](https://github.com/wasmerio/wasmer/pull/7130) fix(Table): handle type mismatch for set/elem/grow/copy/new operations
+  - [#7129](https://github.com/wasmerio/wasmer/pull/7129) fix: never enable memory64 feature (#51)
+  - [#7128](https://github.com/wasmerio/wasmer/pull/7128) fix(Singlepass): lower implicit else through existing else handling
+  - [#7039](https://github.com/wasmerio/wasmer/pull/7039) fix(virtual-fs): resolve and mutate under one lock in mem_fs rename, remove and open
+  - [#7042](https://github.com/wasmerio/wasmer/pull/7042) fix(wasix): pass thread start pointers above 2 GiB to wasi_thread_start
+  - [#7045](https://github.com/wasmerio/wasmer/pull/7045) fix(wasix): report missing processes from proc_signal
+  - [#6943](https://github.com/wasmerio/wasmer/pull/6943) fix(virtual-fs): use atomic host rename across directories
+  - [#6988](https://github.com/wasmerio/wasmer/pull/6988) fix(wasix): clear CLOEXEC for same-fd spawn dup2
+  - [#7097](https://github.com/wasmerio/wasmer/pull/7097) fix(virtual-fs): reject seek overflows and refresh example caches
+  - [#7113](https://github.com/wasmerio/wasmer/pull/7113) fix(wasix): enforce max_task_count exactly
+  - [#7076](https://github.com/wasmerio/wasmer/pull/7076) fix(wasix): preserve directory state on rejected file unlink
+  - [#7033](https://github.com/wasmerio/wasmer/pull/7033) fix(virtual-fs): allow renaming a symlink in mem_fs
+  - [#6681](https://github.com/wasmerio/wasmer/pull/6681) fix poll_read_ready underflow when the file cursor is past EOF
+  - [#6975](https://github.com/wasmerio/wasmer/pull/6975) fix(virtual-fs): poll_write_vectored returned a slice count, not bytes
+  - [#7116](https://github.com/wasmerio/wasmer/pull/7116) fix(Singlepass+riscv64): support fn with many params
+  - [#7119](https://github.com/wasmerio/wasmer/pull/7119) fix(wasix): enforce preopen rights on the resolved path
+  - [#7108](https://github.com/wasmerio/wasmer/pull/7108) fix(Cranelift): handle v128 as exception payload
+  - [#7111](https://github.com/wasmerio/wasmer/pull/7111) fix: clean up Cargo warnings (remove axum package)
+  - [#7114](https://github.com/wasmerio/wasmer/pull/7114) deps(webpki-root-certs): fix RUSTSEC-2026-0383
+  - [#7112](https://github.com/wasmerio/wasmer/pull/7112) fix(Singlepass+aarch64): use long jump in `Operator::I64DivU`
+  - [#7086](https://github.com/wasmerio/wasmer/pull/7086) fix(runtime): Fix ELF frame cleanup and TLS stack test races
+  - [#7011](https://github.com/wasmerio/wasmer/pull/7011) fix(js): discard suspended host calls after store teardown
+  - [#7081](https://github.com/wasmerio/wasmer/pull/7081) fix(Singlepass): fix missing canonicalization for promote/denote
+  - [#7079](https://github.com/wasmerio/wasmer/pull/7079) fix(Singlepass): use correct value_size for some memory ops
+  - [#7066](https://github.com/wasmerio/wasmer/pull/7066) fix(Singlepass): correctly narrow returned value for atomics
+  - [#7068](https://github.com/wasmerio/wasmer/pull/7068) fix(LLVM): use correct loop PHI nodes
+  - [#7067](https://github.com/wasmerio/wasmer/pull/7067) fix(Cranelift): use i32 for exception references
+  - [#7072](https://github.com/wasmerio/wasmer/pull/7072) test(wasix): tighten the CLOEXEC fixtures
+  - [#6979](https://github.com/wasmerio/wasmer/pull/6979) fix(js): make module and shared-memory ownership worker-safe
+  - [#7044](https://github.com/wasmerio/wasmer/pull/7044) fix(wasix): preserve package metadata when command alias installation fails
+  - [#7043](https://github.com/wasmerio/wasmer/pull/7043) fix(wasix): normalize decoded Fetch response headers
+
+
+
 ## 7.5.0 - 01/10/2026
 
 ## Added
