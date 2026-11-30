@@ -325,7 +325,7 @@ impl MachineRiscv {
         src: Location,
     ) -> Result<(), CompileError> {
         let mut temps = vec![];
-        let source = self.location_to_reg(sz, src, &mut temps, ImmType::None, false, None)?;
+        let source = self.location_to_reg(sz, src, &mut temps, ImmType::None, true, None)?;
         let dest = self.location_to_reg(Size::S64, dst, &mut temps, ImmType::None, false, None)?;
         let (Location::GPR(source), Location::GPR(dest)) = (source, dest) else {
             panic!("emit_relaxed_atomic_binop3 expects locations in registers");
@@ -351,6 +351,15 @@ impl MachineRiscv {
                 } else {
                     self.assembler
                         .emit_atomic_binop(op, sz, dest, addr, source)?;
+                }
+                if sz == Size::S32 {
+                    // AMO word instructions sign-extend their result on RV64.
+                    self.assembler.emit_extend(
+                        Size::S32,
+                        false,
+                        Location::GPR(dest),
+                        Location::GPR(dest),
+                    )?;
                 }
                 self.assembler.emit_rwfence()?;
             }
@@ -599,12 +608,31 @@ impl MachineRiscv {
                 })?;
                 temps.push(cond);
 
+                if size == Size::S32 {
+                    // Zero-extend the expected value so that the comparison to follow succeed.
+                    self.assembler.emit_extend(
+                        Size::S32,
+                        false,
+                        Location::GPR(cmp),
+                        Location::GPR(cmp),
+                    )?;
+                }
+
                 // main re-try loop
                 let label_retry = self.get_label();
                 let label_after_retry = self.get_label();
                 self.emit_label(label_retry)?;
 
                 self.assembler.emit_reserved_ld(size, value, addr)?;
+                if size == Size::S32 {
+                    // LR.W sign-extends the loaded word on RV64.
+                    self.assembler.emit_extend(
+                        Size::S32,
+                        false,
+                        Location::GPR(value),
+                        Location::GPR(value),
+                    )?;
+                }
                 self.assembler.emit_cmp(
                     Condition::Eq,
                     Location::GPR(value),
