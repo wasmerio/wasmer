@@ -1,0 +1,37 @@
+(module
+  (memory 1 1 shared)
+  (func (export "cmpx") (param i32) (result i32 i32)
+    (i32.store (i32.const 16) (local.get 0))
+    (i32.atomic.rmw.cmpxchg (i32.const 16) (local.get 0) (i32.const 42))
+    (i32.load (i32.const 16)))
+  (func (export "cmpx64") (param i64) (result i64 i64)
+    (i64.store (i32.const 16) (local.get 0))
+    (i64.atomic.rmw32.cmpxchg_u (i32.const 16) (local.get 0) (i64.const 42))
+    (i64.load (i32.const 16)))
+  (func (export "rmw32") (param i64) (result i64)
+    (i64.store (i32.const 16) (local.get 0))
+    (i64.atomic.rmw32.add_u (i32.const 16) (i64.const 0)))
+  (func (export "xchg32") (param i64) (result i64)
+    (i64.store (i32.const 16) (local.get 0))
+    (i64.atomic.rmw32.xchg_u (i32.const 16) (local.get 0))))
+
+(assert_return (invoke "cmpx" (i32.const 0xf0000000))
+  (i32.const 0xf0000000) (i32.const 42))
+(assert_return (invoke "cmpx64" (i64.const 0xf0000000))
+  (i64.const 0xf0000000) (i64.const 42))
+(assert_return (invoke "rmw32" (i64.const 0xf0000000))
+  (i64.const 0xf0000000))
+(assert_return (invoke "xchg32" (i64.const 0xf0000000))
+  (i64.const 0xf0000000))
+
+(module
+  (memory 1 1 shared)
+  (func (export "repro") (param $x i32) (result i32)
+    (i32.store (i32.const 16) (local.get $x))
+    (drop (i32.atomic.rmw.cmpxchg
+      (i32.const 16)
+      (i32.add (local.get $x) (i32.const 0))
+      (i32.const 42)))
+    (i32.load (i32.const 16))))
+
+(assert_return (invoke "repro" (i32.const 0xf0000000)) (i32.const 42))
