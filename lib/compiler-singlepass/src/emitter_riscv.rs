@@ -93,6 +93,7 @@ pub enum AtomicBinaryOp {
 
 /// Scratch register used in function call trampolines.
 const SCRATCH_REG: GPR = GPR::X28;
+const SCRATCH2_REG: GPR = GPR::X29;
 
 /// Emitter trait for RISC-V.
 #[allow(unused)]
@@ -1829,14 +1830,14 @@ pub fn gen_std_trampoline_riscv(
                     if ImmType::Bits12.compatible_imm(caller_stack_offset as i64) {
                         Location::Memory(GPR::Sp, caller_stack_offset)
                     } else {
-                        a.emit_mov_imm(Location::GPR(GPR::X29), caller_stack_offset as i64)?;
+                        a.emit_mov_imm(Location::GPR(SCRATCH2_REG), caller_stack_offset as i64)?;
                         a.emit_add(
                             Size::S64,
-                            Location::GPR(GPR::X29),
+                            Location::GPR(SCRATCH2_REG),
                             Location::GPR(GPR::Sp),
-                            Location::GPR(GPR::X29),
+                            Location::GPR(SCRATCH2_REG),
                         )?;
-                        Location::Memory(GPR::X29, 0)
+                        Location::Memory(SCRATCH2_REG, 0)
                     };
                 a.emit_sd(sz, Location::GPR(SCRATCH_REG), arg_dest_location)?;
                 caller_stack_offset += 8;
@@ -1854,20 +1855,19 @@ pub fn gen_std_trampoline_riscv(
         let src = if let Some(&reg) = RISCV_RETURN_VALUE_REGISTERS.get(i) {
             reg
         } else {
-            a.emit_ld(
-                Size::S64,
-                false,
-                Location::GPR(SCRATCH_REG),
-                Location::Memory(GPR::Sp, (n_stack_return_slots as u32 * 8) as _),
+            let addr = mem_addr_with_immediate(
+                &mut a,
+                GPR::Sp,
+                (n_stack_return_slots as u32 * 8) as i32,
+                SCRATCH2_REG,
             )?;
+            a.emit_ld(Size::S64, false, Location::GPR(SCRATCH_REG), addr)?;
             n_stack_return_slots += 1;
             SCRATCH_REG
         };
-        a.emit_sd(
-            Size::S64,
-            Location::GPR(src),
-            Location::Memory(args, (i * 16) as _),
-        )?;
+        let offset = 16 * i as i32;
+        let addr = mem_addr_with_immediate(&mut a, args, offset, SCRATCH2_REG)?;
+        a.emit_sd(Size::S64, Location::GPR(src), addr)?;
         output_reporter.check(a.offset().0)?;
     }
 
@@ -2186,5 +2186,25 @@ pub fn gen_import_call_trampoline_riscv(
         alignment: None,
         bytes: section_body,
         relocations: vec![],
+    })
+}
+
+fn mem_addr_with_immediate(
+    a: &mut VecAssembler<RiscvRelocation>,
+    base: GPR,
+    offset: i32,
+    scratch_reg: GPR,
+) -> Result<Location, CompileError> {
+    Ok(if ImmType::Bits12.compatible_imm(i64::from(offset)) {
+        Location::Memory(base, offset)
+    } else {
+        a.emit_mov_imm(Location::GPR(scratch_reg), i64::from(offset))?;
+        a.emit_add(
+            Size::S64,
+            Location::GPR(base),
+            Location::GPR(scratch_reg),
+            Location::GPR(scratch_reg),
+        )?;
+        Location::Memory(scratch_reg, 0)
     })
 }

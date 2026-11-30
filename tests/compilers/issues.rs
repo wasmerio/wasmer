@@ -2176,3 +2176,288 @@ fn fixed_funcref_table_external_mutations(config: crate::Config) -> Result<()> {
     }
     Ok(())
 }
+
+#[compiler_test(issues)]
+fn nested_blocks_stack_overflow(mut config: crate::Config) -> Result<()> {
+    if config.compiler == crate::Compiler::V8 {
+        return Ok(());
+    }
+
+    // The test is really slow under Cranelift as it's running expensive debug_assert checks!
+    #[cfg(debug_assertions)]
+    {
+        if config.compiler == crate::Compiler::Cranelift {
+            return Ok(());
+        }
+    }
+
+    const NESTED_BLOCKS: usize = 200_000;
+
+    let mut store = config.store();
+    let wat = format!(
+        "(module
+            (func $run (export \"run\") (result i32)
+                {}
+                i32.const 1
+                {}
+            )
+        )",
+        "(block (result i32)\n".repeat(NESTED_BLOCKS),
+        ")".repeat(NESTED_BLOCKS),
+    );
+
+    let module = Module::new(&store, wat)?;
+    let instance = Instance::new(&mut store, &module, &imports! {})?;
+    let run: TypedFunction<(), i32> = instance.exports.get_typed_function(&store, "run")?;
+    let result = run.call(&mut store);
+
+    match config.compiler {
+        crate::Compiler::Cranelift | crate::Compiler::LLVM => {
+            // The code generated can optimize out the excessive stack usage.
+            assert_eq!(result.unwrap(), 1);
+        }
+        crate::Compiler::Singlepass => {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "RuntimeError: call stack exhausted"
+            );
+        }
+        crate::Compiler::V8 => unreachable!(),
+    }
+
+    Ok(())
+}
+
+// Walk past the maximum successful depth. Every failure must report a clean stack overflow.
+fn assert_stack_exhaustion_at_recursion_limit(store: &mut Store, run: &TypedFunction<i32, ()>) {
+    // Find the deepest recursion level that still completes successfully.
+    let mut lo = 0i32;
+    let mut hi = 1i32;
+    while run.call(store, hi).is_ok() {
+        lo = hi;
+        hi *= 2;
+    }
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if run.call(store, mid).is_ok() {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+
+    for n in lo..lo + 2000 {
+        if let Err(e) = run.call(store, n) {
+            assert_eq!(
+                e.to_string(),
+                "RuntimeError: call stack exhausted",
+                "at depth {n}"
+            );
+        }
+    }
+}
+
+#[compiler_test(issues)]
+fn multi_value_call_probe_hole(mut config: crate::Config) -> Result<()> {
+    if config.compiler == crate::Compiler::V8 {
+        return Ok(());
+    }
+
+    const PARAMS: usize = 200;
+    const RESULTS: usize = 600;
+
+    let wat = format!(
+        "(module
+            (func $sink (param {p}) (result {r})
+                {push_results}
+            )
+            (func $rec (param i32)
+                (if (i32.eqz (local.get 0))
+                    (then
+                        {push_args}
+                        (call $sink)
+                        {drops}
+                    )
+                    (else (call $rec (i32.sub (local.get 0) (i32.const 1))))
+                )
+            )
+            (func (export \"run\") (param i32) (call $rec (local.get 0)))
+        )",
+        p = "i64 ".repeat(PARAMS),
+        r = "i64 ".repeat(RESULTS),
+        push_results = "(i64.const 0)\n".repeat(RESULTS),
+        push_args = "(i64.const 1)\n".repeat(PARAMS),
+        drops = "(drop)\n".repeat(RESULTS),
+    );
+
+    let mut store = config.store();
+    let module = Module::new(&store, wat)?;
+    let instance = Instance::new(&mut store, &module, &imports! {})?;
+    let run: TypedFunction<i32, ()> = instance.exports.get_typed_function(&store, "run")?;
+
+    assert_stack_exhaustion_at_recursion_limit(&mut store, &run);
+
+    Ok(())
+}
+
+#[compiler_test(issues)]
+fn all_params_static_area_probe_hole(mut config: crate::Config) -> Result<()> {
+    if config.compiler == crate::Compiler::V8 {
+        return Ok(());
+    }
+
+    const PARAMS: usize = 1000;
+
+    let wat = format!(
+        "(module
+            (func $big (param {p}))
+            (func $rec (param i32)
+                (if (i32.eqz (local.get 0))
+                    (then {push_args} (call $big))
+                    (else (call $rec (i32.sub (local.get 0) (i32.const 1))))
+                )
+            )
+            (func (export \"run\") (param i32) (call $rec (local.get 0)))
+        )",
+        p = "i64 ".repeat(PARAMS),
+        push_args = "(i64.const 1)\n".repeat(PARAMS),
+    );
+
+    let mut store = config.store();
+    let module = Module::new(&store, wat)?;
+    let instance = Instance::new(&mut store, &module, &imports! {})?;
+    let run: TypedFunction<i32, ()> = instance.exports.get_typed_function(&store, "run")?;
+
+    assert_stack_exhaustion_at_recursion_limit(&mut store, &run);
+
+    Ok(())
+}
+
+#[compiler_test(issues)]
+fn probe_watermark_control_flow(mut config: crate::Config) -> Result<()> {
+    if config.compiler == crate::Compiler::V8 {
+        return Ok(());
+    }
+
+    const NEST: usize = 1000;
+
+    let nest = format!(
+        "{}(i32.const 1){}",
+        "(block (result i32)\n".repeat(NEST),
+        ")".repeat(NEST)
+    );
+    let wat = format!(
+        "(module
+            (func $victim (param i32)
+                (if (local.get 0) (then (drop {nest})))
+                (drop {nest})
+            )
+            (func $rec (param i32)
+                (if (i32.eqz (local.get 0))
+                    (then (call $victim (i32.const 0)))
+                    (else (call $rec (i32.sub (local.get 0) (i32.const 1))))
+                )
+            )
+            (func (export \"run\") (param i32) (call $rec (local.get 0)))
+        )"
+    );
+
+    let mut store = config.store();
+    let module = Module::new(&store, wat)?;
+    let instance = Instance::new(&mut store, &module, &imports! {})?;
+    let run: TypedFunction<i32, ()> = instance.exports.get_typed_function(&store, "run")?;
+
+    assert_stack_exhaustion_at_recursion_limit(&mut store, &run);
+
+    Ok(())
+}
+
+#[compiler_test(issues)]
+fn many_locals_probe(mut config: crate::Config) -> Result<()> {
+    if config.compiler == crate::Compiler::V8 {
+        return Ok(());
+    }
+    const LOCALS: usize = 5000;
+    let wat = format!(
+        "(module
+            (func $rec (param i32) (local {l})
+                (if (i32.eqz (local.get 0))
+                    (then (nop))
+                    (else (call $rec (i32.sub (local.get 0) (i32.const 1))))
+                )
+            )
+            (func (export \"run\") (param i32) (call $rec (local.get 0)))
+        )",
+        l = "i64 ".repeat(LOCALS)
+    );
+    let mut store = config.store();
+    let module = Module::new(&store, wat)?;
+    let instance = Instance::new(&mut store, &module, &imports! {})?;
+    let run: TypedFunction<i32, ()> = instance.exports.get_typed_function(&store, "run")?;
+    assert_stack_exhaustion_at_recursion_limit(&mut store, &run);
+    Ok(())
+}
+
+#[compiler_test(issues)]
+fn loop_block_params_probe(mut config: crate::Config) -> Result<()> {
+    if config.compiler == crate::Compiler::V8 {
+        return Ok(());
+    }
+    const N: usize = 800;
+    let wat = format!(
+        "(module
+            (func $victim (param i32)
+                {push}
+                (loop (param {p}) (result {p})
+                )
+                {drops}
+            )
+            (func $rec (param i32)
+                (if (i32.eqz (local.get 0))
+                    (then (call $victim (i32.const 0)))
+                    (else (call $rec (i32.sub (local.get 0) (i32.const 1))))
+                )
+            )
+            (func (export \"run\") (param i32) (call $rec (local.get 0)))
+        )",
+        p = "i64 ".repeat(N),
+        push = "(i64.const 3)\n".repeat(N),
+        drops = "(drop)\n".repeat(N),
+    );
+    let mut store = config.store();
+    let module = Module::new(&store, wat)?;
+    let instance = Instance::new(&mut store, &module, &imports! {})?;
+    let run: TypedFunction<i32, ()> = instance.exports.get_typed_function(&store, "run")?;
+    assert_stack_exhaustion_at_recursion_limit(&mut store, &run);
+    Ok(())
+}
+
+#[compiler_test(issues)]
+fn many_results(mut config: crate::Config) -> Result<()> {
+    const RESULTS: usize = 1000;
+
+    let wat = format!(
+        "(module
+            (func (export \"many_results\") (result {result_types})
+                {result_values}
+            )
+        )",
+        result_types = "i64 ".repeat(RESULTS),
+        result_values = (0..RESULTS).map(|i| format!("i64.const {i}")).join("\n"),
+    );
+
+    let mut store = config.store();
+    let module = Module::new(&store, wat)?;
+    let instance = Instance::new(&mut store, &module, &imports! {})?;
+    let results = instance
+        .exports
+        .get_function("many_results")?
+        .call(&mut store, &[])?;
+
+    assert_eq!(results.len(), RESULTS);
+    for (i, result) in results.iter().enumerate() {
+        assert_eq!(result, &Value::I64(i as i64), "result {i}");
+    }
+
+    Ok(())
+}

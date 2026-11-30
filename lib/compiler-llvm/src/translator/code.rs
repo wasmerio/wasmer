@@ -595,7 +595,9 @@ impl FuncTranslator {
                 passes.push("reassociate");
                 passes.push("simplifycfg");
                 passes.push("gvn");
-                passes.push("memcpyopt");
+                // Can generate memset or memcpy run-time library calls:
+                // https://www.llvm.org/docs/Passes.html#memcpyopt-memcpy-optimization
+                //passes.push("memcpyopt");
                 passes.push("dse");
                 passes.push("dce");
                 //passes.push("instcombine");

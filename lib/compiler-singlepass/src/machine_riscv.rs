@@ -1985,7 +1985,7 @@ impl Machine for MachineRiscv {
         for r in used_gprs.iter() {
             self.assembler.emit_push(Size::S64, Location::GPR(*r))?;
         }
-        Ok(used_gprs.len() * 16)
+        Ok(used_gprs.len() * 8)
     }
 
     fn pop_used_gpr(&mut self, used_gprs: &[Self::GPR]) -> Result<(), CompileError> {
