@@ -536,12 +536,13 @@ impl MachineX86_64 {
             self.assembler
                 .emit_mov(Size::S64, bound_loc, Location::GPR(tmp2))?;
 
-            // We will compare the upper bound limit without having add the "temp_base" value, as it's a constant
-            self.assembler.emit_lea(
+            // Trap on underflow so zero-page memories cannot wrap the bound.
+            self.assembler.emit_sub(
                 Size::S64,
-                Location::Memory(tmp2, -(value_size as i32)),
+                Location::Imm32(value_size as u32),
                 Location::GPR(tmp2),
             )?;
+            self.assembler.emit_jmp(Condition::Carry, heap_access_oob)?;
             // Trap if the end address of the requested area is above that of the linear memory.
             self.emit_relaxed_cmp(Size::S64, Location::GPR(tmp2), Location::GPR(tmp_addr))?;
 

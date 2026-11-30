@@ -147,3 +147,4 @@ v8                  wasmer::return_nan_canonicalization
 v8                  spec::global
 v8                  spec::table_grow
 v8                  wasmer::table_huge
+v8                  traps::test_zero_page_memory_access
