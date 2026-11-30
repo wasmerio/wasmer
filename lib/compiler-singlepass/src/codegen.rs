@@ -1310,7 +1310,13 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                     (Location::Memory(tmp, 0), Some(tmp))
                 };
 
-                self.machine.emit_relaxed_mov(Size::S64, src, loc)?;
+                // Narrow moves NaN-box f32 values when loading them into RISC-V FPRs.
+                let size = if ty == WpType::F32 {
+                    Size::S32
+                } else {
+                    Size::S64
+                };
+                self.machine.emit_relaxed_mov(size, src, loc)?;
 
                 if let Some(tmp) = tmp {
                     self.machine.release_gpr(tmp);
@@ -2807,7 +2813,12 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                     .collect_vec();
                 for (i, phi_param) in phi_params.into_iter().enumerate() {
                     let loc = self.acquire_location(&param_types[i])?;
-                    self.machine.emit_relaxed_mov(Size::S64, phi_param.0, loc)?;
+                    let size = if param_types[i] == WpType::F32 {
+                        Size::S32
+                    } else {
+                        Size::S64
+                    };
+                    self.machine.emit_relaxed_mov(size, phi_param.0, loc)?;
                     self.value_stack.push((loc, phi_param.1));
                 }
 
