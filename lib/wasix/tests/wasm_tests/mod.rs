@@ -793,6 +793,10 @@ edition = "2021"
 name = "main"
 path = "{source_filename}"
 
+# TODO: newer Cargo defaults to "line-tables-only" that cannot be parsed by older cargo-wasix
+[profile.dev]
+debug = 1
+
 [workspace]
 "#
     );
