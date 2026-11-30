@@ -1219,34 +1219,19 @@ impl MachineARM64 {
         Ok(())
     }
 
-    fn set_default_nan(&mut self, temps: &mut Vec<GPR>) -> Result<GPR, CompileError> {
-        // temporarily set FPCR to DefaultNan
-        let old_fpcr = self.acquire_temp_gpr().ok_or_else(|| {
-            CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
-        })?;
-        temps.push(old_fpcr);
+    fn set_default_nan(&mut self) -> Result<GPR, CompileError> {
+        // Return registers may already be populated. Keep the saved FPCR out of
+        // the temp pool and X17, which move_location uses as scratch.
+        let old_fpcr = GPR::X16;
         self.assembler.emit_read_fpcr(old_fpcr)?;
-        let new_fpcr = self.acquire_temp_gpr().ok_or_else(|| {
-            CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
-        })?;
-        temps.push(new_fpcr);
-        let tmp = self.acquire_temp_gpr().ok_or_else(|| {
-            CompileError::Codegen("singlepass cannot acquire temp gpr".to_owned())
-        })?;
-        temps.push(tmp);
-        self.assembler
-            .emit_mov(Size::S32, Location::Imm32(1), Location::GPR(tmp))?;
-        self.assembler
-            .emit_mov(Size::S64, Location::GPR(old_fpcr), Location::GPR(new_fpcr))?;
-        // DN is bit 25 of FPCR
-        self.assembler.emit_bfi(
+        // DN is bit 25 of FPCR.
+        self.assembler.emit_or(
             Size::S64,
-            Location::GPR(tmp),
-            25,
-            1,
-            Location::GPR(new_fpcr),
+            Location::GPR(old_fpcr),
+            Location::Imm64(1 << 25),
+            Location::GPR(SCRATCH_REG),
         )?;
-        self.assembler.emit_write_fpcr(new_fpcr)?;
+        self.assembler.emit_write_fpcr(SCRATCH_REG)?;
         Ok(old_fpcr)
     }
     fn set_trap_enabled(&mut self, temps: &mut Vec<GPR>) -> Result<GPR, CompileError> {
@@ -2252,8 +2237,7 @@ impl Machine for MachineARM64 {
         output: Location,
     ) -> Result<(), CompileError> {
         let mut tempn = vec![];
-        let mut temps = vec![];
-        let old_fpcr = self.set_default_nan(&mut temps)?;
+        let old_fpcr = self.set_default_nan()?;
         // use FMAX (input, input) => output to automatically normalize the NaN
         match (sz, input, output) {
             (Size::S32, Location::SIMD(_), Location::SIMD(_)) => {
@@ -2284,9 +2268,6 @@ impl Machine for MachineARM64 {
         }
 
         self.restore_fpcr(old_fpcr)?;
-        for r in temps {
-            self.release_gpr(r);
-        }
         for r in tempn {
             self.release_simd(r);
         }
@@ -7998,8 +7979,7 @@ impl Machine for MachineARM64 {
         loc_b: Location,
         ret: Location,
     ) -> Result<(), CompileError> {
-        let mut temps = vec![];
-        let old_fpcr = self.set_default_nan(&mut temps)?;
+        let old_fpcr = self.set_default_nan()?;
         self.emit_relaxed_binop3_neon(
             Assembler::emit_fmin,
             Size::S64,
@@ -8008,11 +7988,7 @@ impl Machine for MachineARM64 {
             ret,
             ImmType::None,
         )?;
-        self.restore_fpcr(old_fpcr)?;
-        for r in temps {
-            self.release_gpr(r);
-        }
-        Ok(())
+        self.restore_fpcr(old_fpcr)
     }
 
     fn f64_max(
@@ -8021,8 +7997,7 @@ impl Machine for MachineARM64 {
         loc_b: Location,
         ret: Location,
     ) -> Result<(), CompileError> {
-        let mut temps = vec![];
-        let old_fpcr = self.set_default_nan(&mut temps)?;
+        let old_fpcr = self.set_default_nan()?;
         self.emit_relaxed_binop3_neon(
             Assembler::emit_fmax,
             Size::S64,
@@ -8031,11 +8006,7 @@ impl Machine for MachineARM64 {
             ret,
             ImmType::None,
         )?;
-        self.restore_fpcr(old_fpcr)?;
-        for r in temps {
-            self.release_gpr(r);
-        }
-        Ok(())
+        self.restore_fpcr(old_fpcr)
     }
 
     fn f64_add(
@@ -8283,8 +8254,7 @@ impl Machine for MachineARM64 {
         loc_b: Location,
         ret: Location,
     ) -> Result<(), CompileError> {
-        let mut temps = vec![];
-        let old_fpcr = self.set_default_nan(&mut temps)?;
+        let old_fpcr = self.set_default_nan()?;
         self.emit_relaxed_binop3_neon(
             Assembler::emit_fmin,
             Size::S32,
@@ -8293,11 +8263,7 @@ impl Machine for MachineARM64 {
             ret,
             ImmType::None,
         )?;
-        self.restore_fpcr(old_fpcr)?;
-        for r in temps {
-            self.release_gpr(r);
-        }
-        Ok(())
+        self.restore_fpcr(old_fpcr)
     }
 
     fn f32_max(
@@ -8306,8 +8272,7 @@ impl Machine for MachineARM64 {
         loc_b: Location,
         ret: Location,
     ) -> Result<(), CompileError> {
-        let mut temps = vec![];
-        let old_fpcr = self.set_default_nan(&mut temps)?;
+        let old_fpcr = self.set_default_nan()?;
         self.emit_relaxed_binop3_neon(
             Assembler::emit_fmax,
             Size::S32,
@@ -8316,11 +8281,7 @@ impl Machine for MachineARM64 {
             ret,
             ImmType::None,
         )?;
-        self.restore_fpcr(old_fpcr)?;
-        for r in temps {
-            self.release_gpr(r);
-        }
-        Ok(())
+        self.restore_fpcr(old_fpcr)
     }
 
     fn f32_add(
