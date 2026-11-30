@@ -84,8 +84,6 @@ enum ImmType {
     OffsetDWord,
 }
 
-const SCRATCH_REG: GPR = GPR::X17;
-
 #[allow(dead_code)]
 impl MachineARM64 {
     pub fn new(target: Option<Target>) -> Self {

@@ -2461,3 +2461,93 @@ fn many_results(mut config: crate::Config) -> Result<()> {
 
     Ok(())
 }
+
+/// Exercise the import trampoline, rather than passing the arguments through
+/// the host-to-Wasm entry trampoline.
+#[compiler_test(issues)]
+fn import_trampoline_with_many_arguments(mut config: crate::Config) -> Result<()> {
+    for params in [1, 10, 100, 500, 1000] {
+        let mut store = config.store();
+        let wat = format!(
+            r#"(module
+                (import "host" "sum" (func $sum (param {types}) (result i64)))
+                (func (export "run") (result i64)
+                    {arguments}
+                    call $sum))"#,
+            types = "i64 ".repeat(params),
+            arguments = (1..=params).map(|i| format!("i64.const {i}")).join("\n"),
+        );
+        let module = Module::new(&store, wat)
+            .with_context(|| format!("Cannot compile import with {params} arguments"))?;
+        let sum = Function::new(
+            &mut store,
+            FunctionType::new(vec![Type::I64; params], vec![Type::I64]),
+            move |args| {
+                assert_eq!(args.len(), params);
+                // Check every slot: a sum alone would not detect reordered arguments.
+                for (i, arg) in args.iter().enumerate() {
+                    assert_eq!(arg, &Value::I64(i as i64 + 1), "argument {i} of {params}");
+                }
+                Ok(vec![Value::I64((1..=params as i64).sum())])
+            },
+        );
+        let instance = Instance::new(
+            &mut store,
+            &module,
+            &imports! { "host" => { "sum" => sum } },
+        )?;
+        let run: TypedFunction<(), i64> = instance.exports.get_typed_function(&store, "run")?;
+        // Repeated calls also exercise stack restoration after the large call.
+        for _ in 0..3 {
+            assert_eq!(
+                run.call(&mut store)?,
+                (1..=params as i64).sum::<i64>(),
+                "import with {params} arguments",
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[compiler_test(issues)]
+fn dynamic_function_probes_large_values_array(mut config: crate::Config) -> Result<()> {
+    if config.compiler == crate::Compiler::V8 {
+        return Ok(());
+    }
+
+    const PARAMS: usize = 300;
+
+    let wat = format!(
+        "(module
+            (import \"host\" \"large\" (func $large (param {params})))
+            (func $rec (param i32)
+                (if (i32.eqz (local.get 0))
+                    (then {arguments} (call $large))
+                    (else (call $rec (i32.sub (local.get 0) (i32.const 1))))
+                )
+            )
+            (func (export \"run\") (param i32) (call $rec (local.get 0)))
+        )",
+        params = "i64 ".repeat(PARAMS),
+        arguments = "(i64.const 0)\n".repeat(PARAMS),
+    );
+
+    let mut store = config.store();
+    let module = Module::new(&store, wat)?;
+    let large = Function::new(
+        &mut store,
+        FunctionType::new(vec![Type::I64; PARAMS], vec![]),
+        |_| Ok(vec![]),
+    );
+    let instance = Instance::new(
+        &mut store,
+        &module,
+        &imports! { "host" => { "large" => large } },
+    )?;
+    let run: TypedFunction<i32, ()> = instance.exports.get_typed_function(&store, "run")?;
+
+    assert_stack_exhaustion_at_recursion_limit(&mut store, &run);
+
+    Ok(())
+}
