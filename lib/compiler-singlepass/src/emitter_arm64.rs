@@ -5,7 +5,8 @@ pub use crate::{
 };
 use crate::{
     codegen_error, common_decl::Size, location::Location as AbstractLocation,
-    machine_arm64::ARM64_RETURN_VALUE_REGISTERS, output_reporter::ChunkedOutputReporter,
+    machine::NATIVE_PAGE_SIZE, machine_arm64::ARM64_RETURN_VALUE_REGISTERS,
+    output_reporter::ChunkedOutputReporter,
 };
 pub use dynasmrt::aarch64::{encode_logical_immediate_32bit, encode_logical_immediate_64bit};
 use dynasmrt::{
@@ -22,6 +23,8 @@ use wasmer_types::{
 };
 
 type Assembler = VecAssembler<Aarch64Relocation>;
+
+pub(crate) const SCRATCH_REG: GPR = GPR::X16;
 
 /// Force `dynasm!` to use the correct arch (aarch64) when cross-compiling.
 /// `dynasm!` proc-macro tries to auto-detect it by default by looking at the
@@ -2804,6 +2807,34 @@ impl EmitterARM64 for Assembler {
     }
 }
 
+// Allocate and probe the stack frame one native page at a time. The
+// trampoline runs on the wasm stack and must not jump over its
+// one-page guard.
+fn allocate_stack_with_probe(
+    a: &mut VecAssembler<Aarch64Relocation>,
+    output_reporter: &mut ChunkedOutputReporter<'_>,
+    stack_offset: u32,
+) -> Result<(), CompileError> {
+    // Intentionally emit stack probe more often, so that we don't need another scratch register.
+    const CHUNK_SIZE: usize = 0x800;
+    const _: () = assert!(CHUNK_SIZE <= NATIVE_PAGE_SIZE);
+
+    let mut remaining = stack_offset as usize;
+    while remaining != 0 {
+        let chunk = remaining.min(CHUNK_SIZE) as u32;
+        dynasm!(a ; sub sp, sp, chunk);
+        a.emit_str(
+            Size::S64,
+            Location::GPR(GPR::XzrSp),
+            Location::Memory(GPR::XzrSp, 0),
+        )?;
+        remaining -= chunk as usize;
+        output_reporter.check(a.offset().0)?;
+    }
+
+    Ok(())
+}
+
 pub fn gen_std_trampoline_arm64(
     sig: &FunctionType,
     calling_convention: CallingConvention,
@@ -2829,18 +2860,11 @@ pub fn gen_std_trampoline_arm64(
         .results()
         .len()
         .saturating_sub(ARM64_RETURN_VALUE_REGISTERS.len());
-    let mut stack_offset = (stack_args + stack_return_slots) as u32 * 8;
+    let mut stack_offset = u32::try_from((stack_args + stack_return_slots) * 8)
+        .map_err(|_| CompileError::Codegen("Too many param/return values".to_string()))?;
     if stack_offset > 0 {
-        if !stack_offset.is_multiple_of(16) {
-            stack_offset += 8;
-            assert!(stack_offset.is_multiple_of(16));
-        }
-        if stack_offset < 0x1000 {
-            dynasm!(a ; sub sp, sp, stack_offset);
-        } else {
-            a.emit_mov_imm(Location::GPR(GPR::X26), stack_offset as u64)?;
-            dynasm!(a ; sub sp, sp, x26);
-        }
+        stack_offset = stack_offset.next_multiple_of(16);
+        allocate_stack_with_probe(&mut a, &mut output_reporter, stack_offset)?;
     }
 
     // Move arguments to their locations.
@@ -2874,15 +2898,14 @@ pub fn gen_std_trampoline_arm64(
                     }
                     _ => (),
                 };
-                // using X16 as scratch reg
                 a.emit_ldr(
                     sz,
-                    Location::GPR(GPR::X16),
+                    Location::GPR(SCRATCH_REG),
                     Location::Memory(args, (i * 16) as i32),
                 )?;
                 a.emit_str(
                     sz,
-                    Location::GPR(GPR::X16),
+                    Location::GPR(SCRATCH_REG),
                     Location::Memory(GPR::XzrSp, caller_stack_offset as _),
                 )?;
                 match calling_convention {
@@ -2906,14 +2929,13 @@ pub fn gen_std_trampoline_arm64(
         let src = if let Some(&reg) = ARM64_RETURN_VALUE_REGISTERS.get(i) {
             reg
         } else {
-            let loc = GPR::X16;
             a.emit_ldr(
                 Size::S64,
-                Location::GPR(GPR::X16),
+                Location::GPR(SCRATCH_REG),
                 Location::Memory(GPR::XzrSp, (n_stack_return_slots as u32 * 8) as _),
             )?;
             n_stack_return_slots += 1;
-            loc
+            SCRATCH_REG
         };
         a.emit_str(
             Size::S64,
@@ -2932,8 +2954,8 @@ pub fn gen_std_trampoline_arm64(
     if restored_stack_offset < 0x1000 {
         dynasm!(a; add sp, sp, restored_stack_offset);
     } else {
-        a.emit_mov_imm(Location::GPR(GPR::X26), restored_stack_offset as u64)?;
-        dynasm!(a; add sp, sp, x26);
+        a.emit_mov_imm(Location::GPR(SCRATCH_REG), restored_stack_offset as u64)?;
+        dynasm!(a; add sp, sp, X(SCRATCH_REG));
     }
     dynasm!(a; ret);
 
@@ -2955,41 +2977,25 @@ pub fn gen_std_dynamic_import_trampoline_arm64(
     let mut a = Assembler::new(0);
     let mut output_reporter = ChunkedOutputReporter::new(progress_callback);
     // Allocate argument array.
-    let stack_offset: usize = 16 * std::cmp::max(sig.params().len(), sig.results().len());
-    // Save LR and X26, as scratch register
+    let stack_offset =
+        u32::try_from(16 * std::cmp::max(sig.params().len(), sig.results().len()))
+            .map_err(|_| CompileError::Codegen("Too many param/return values".to_string()))?;
     a.emit_stpdb(
         Size::S64,
         Location::GPR(GPR::X30),
-        Location::GPR(GPR::X26),
+        Location::GPR(GPR::XzrSp),
         GPR::XzrSp,
         16,
     )?;
 
-    if stack_offset != 0 {
-        if stack_offset < 0x1000 {
-            a.emit_sub(
-                Size::S64,
-                Location::GPR(GPR::XzrSp),
-                Location::Imm32(stack_offset as _),
-                Location::GPR(GPR::XzrSp),
-            )?;
-        } else {
-            a.emit_mov_imm(Location::GPR(GPR::X26), stack_offset as u64)?;
-            a.emit_sub(
-                Size::S64,
-                Location::GPR(GPR::XzrSp),
-                Location::GPR(GPR::X26),
-                Location::GPR(GPR::XzrSp),
-            )?;
-        }
-    }
+    allocate_stack_with_probe(&mut a, &mut output_reporter, stack_offset)?;
 
     // Copy arguments.
     if !sig.params().is_empty() {
         let mut argalloc = ArgumentRegisterAllocator::default();
         argalloc.next(Type::I64, calling_convention).unwrap(); // skip VMContext
 
-        let mut stack_param_count: usize = 0;
+        let mut stack_param_count: u32 = 0;
 
         for (i, ty) in sig.params().iter().enumerate() {
             let source_loc = match argalloc.next(*ty, calling_convention)? {
@@ -3008,7 +3014,7 @@ pub fn gen_std_dynamic_import_trampoline_arm64(
                     };
                     a.emit_ldr(
                         sz,
-                        Location::GPR(GPR::X26),
+                        Location::GPR(SCRATCH_REG),
                         Location::Memory(GPR::XzrSp, (stack_offset + 16 + stack_param_count) as _),
                     )?;
                     stack_param_count += match sz {
@@ -3018,7 +3024,7 @@ pub fn gen_std_dynamic_import_trampoline_arm64(
                             "singlepass unreachable in gen_std_dynamic_import_trampoline_arm64"
                         ),
                     };
-                    Location::GPR(GPR::X26)
+                    Location::GPR(SCRATCH_REG)
                 }
             };
             a.emit_str(
@@ -3042,7 +3048,12 @@ pub fn gen_std_dynamic_import_trampoline_arm64(
         _ => {
             // Load target address.
             let offset = vmoffsets.vmdynamicfunction_import_context_address();
-            a.emit_ldur(Size::S64, Location::GPR(GPR::X26), GPR::X0, offset as i32)?;
+            a.emit_ldur(
+                Size::S64,
+                Location::GPR(SCRATCH_REG),
+                GPR::X0,
+                offset as i32,
+            )?;
             // Load values array.
             a.emit_add(
                 Size::S64,
@@ -3054,7 +3065,7 @@ pub fn gen_std_dynamic_import_trampoline_arm64(
     };
 
     // Call target.
-    a.emit_call_register(GPR::X26)?;
+    a.emit_call_register(SCRATCH_REG)?;
 
     // Fetch return value.
     if !sig.results().is_empty() {
@@ -3076,11 +3087,11 @@ pub fn gen_std_dynamic_import_trampoline_arm64(
                 Location::GPR(GPR::XzrSp),
             )?;
         } else {
-            a.emit_mov_imm(Location::GPR(GPR::X26), stack_offset as u64)?;
+            a.emit_mov_imm(Location::GPR(SCRATCH_REG), stack_offset as u64)?;
             a.emit_add(
                 Size::S64,
                 Location::GPR(GPR::XzrSp),
-                Location::GPR(GPR::X26),
+                Location::GPR(SCRATCH_REG),
                 Location::GPR(GPR::XzrSp),
             )?;
         }
@@ -3088,7 +3099,7 @@ pub fn gen_std_dynamic_import_trampoline_arm64(
     a.emit_ldpia(
         Size::S64,
         Location::GPR(GPR::X30),
-        Location::GPR(GPR::X26),
+        Location::GPR(GPR::XzrSp),
         GPR::XzrSp,
         16,
     )?;
@@ -3143,11 +3154,11 @@ pub fn gen_import_call_trampoline_arm64(
                             Location::GPR(GPR::XzrSp),
                         )?;
                     } else {
-                        a.emit_mov_imm(Location::GPR(GPR::X16), stack_offset as u64)?;
+                        a.emit_mov_imm(Location::GPR(SCRATCH_REG), stack_offset as u64)?;
                         a.emit_sub(
                             Size::S64,
                             Location::GPR(GPR::XzrSp),
-                            Location::GPR(GPR::X16),
+                            Location::GPR(SCRATCH_REG),
                             Location::GPR(GPR::XzrSp),
                         )?;
                     }
@@ -3190,10 +3201,10 @@ pub fn gen_import_call_trampoline_arm64(
                         Some(ARM64Register::NEON(neon)) => Location::SIMD(neon),
                         None => {
                             // No register can be allocated. Put this argument on the stack.
-                            a.emit_ldr(Size::S64, Location::GPR(GPR::X16), prev_loc)?;
+                            a.emit_ldr(Size::S64, Location::GPR(SCRATCH_REG), prev_loc)?;
                             a.emit_str(
                                 Size::S64,
-                                Location::GPR(GPR::X16),
+                                Location::GPR(SCRATCH_REG),
                                 Location::Memory(
                                     GPR::XzrSp,
                                     (stack_offset + caller_stack_offset) as i32,
@@ -3218,11 +3229,11 @@ pub fn gen_import_call_trampoline_arm64(
                             Location::GPR(GPR::XzrSp),
                         )?;
                     } else {
-                        a.emit_mov_imm(Location::GPR(GPR::X16), stack_offset as u64)?;
+                        a.emit_mov_imm(Location::GPR(SCRATCH_REG), stack_offset as u64)?;
                         a.emit_add(
                             Size::S64,
                             Location::GPR(GPR::XzrSp),
-                            Location::GPR(GPR::X16),
+                            Location::GPR(SCRATCH_REG),
                             Location::GPR(GPR::XzrSp),
                         )?;
                     }
@@ -3241,11 +3252,11 @@ pub fn gen_import_call_trampoline_arm64(
         if (offset > 0) && ((offset < 0xF8) || (offset < 0x7FF8 && offset.is_multiple_of(8))) {
             offset
         } else {
-            a.emit_mov_imm(Location::GPR(GPR::X16), (offset as i64) as u64)?;
+            a.emit_mov_imm(Location::GPR(SCRATCH_REG), (offset as i64) as u64)?;
             a.emit_add(
                 Size::S64,
                 Location::GPR(GPR::X0),
-                Location::GPR(GPR::X16),
+                Location::GPR(SCRATCH_REG),
                 Location::GPR(GPR::X0),
             )?;
             0
@@ -3259,7 +3270,7 @@ pub fn gen_import_call_trampoline_arm64(
             if (ptr_arg_offset as u32).is_multiple_of(8) {
                 a.emit_ldr(
                     Size::S64,
-                    Location::GPR(GPR::X16),
+                    Location::GPR(SCRATCH_REG),
                     Location::Memory(GPR::X0, ptr_arg_offset), // function pointer
                 )?;
                 a.emit_ldr(
@@ -3270,7 +3281,7 @@ pub fn gen_import_call_trampoline_arm64(
             } else {
                 a.emit_ldur(
                     Size::S64,
-                    Location::GPR(GPR::X16),
+                    Location::GPR(SCRATCH_REG),
                     GPR::X0,
                     ptr_arg_offset, // function pointer
                 )?;
@@ -3283,7 +3294,7 @@ pub fn gen_import_call_trampoline_arm64(
             }
         }
     }
-    a.emit_b_register(GPR::X16)?;
+    a.emit_b_register(SCRATCH_REG)?;
 
     let mut contents = a.finalize().unwrap();
     contents.shrink_to_fit();

@@ -62,8 +62,29 @@ type LocationWithCanonicalization<M: Machine> = (Location<M::GPR, M::SIMD>, Cano
 /// Stack offset tracking in bytes where we track the maximum offset.
 #[derive(Default)]
 struct TrackedStackOffset {
+    // Current bottom of the stack.
     offset: usize,
+    // The maximum stack allocation within the function.
     maximum_offset: usize,
+}
+
+// Emit a stack probe at every native page boundary in `(from, to]`.
+//
+// This prevents stack growth from skipping the guard page, ensuring that stack
+// overflows are detected instead of causing a segmentation fault on later access.
+fn emit_stack_probe<M: Machine>(
+    func_gen: &mut FuncGen<'_, M>,
+    from: usize,
+    to: usize,
+) -> Result<(), CompileError> {
+    for page in (from + 1).div_ceil(NATIVE_PAGE_SIZE)..=to / NATIVE_PAGE_SIZE {
+        let loc = func_gen
+            .machine
+            .local_on_stack((page * NATIVE_PAGE_SIZE) as i32);
+        func_gen.machine.zero_location(Size::S64, loc)?;
+        func_gen.ensure_output_size_within_limit()?;
+    }
+    Ok(())
 }
 
 impl TrackedStackOffset {
@@ -437,6 +458,9 @@ impl<'a, M: Machine> FuncGen<'a, M> {
             .value_stack
             .drain(self.value_stack.len() - stack_slots..)
             .collect_vec();
+
+        let stack_offset = self.stack_offset.get();
+        emit_stack_probe(self, stack_offset, stack_offset + return_slots * 8)?;
         let extra_slots = (0..return_slots)
             .map(|_| self.acquire_location_on_stack())
             .collect::<Result<Vec<_>, _>>()?;
@@ -525,16 +549,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
         static_area_size = static_area_size.next_multiple_of(M::STACK_ALIGNMENT);
 
         // Stack probe.
-        //
-        // `rep stosq` writes data from low address to high address and may skip the stack guard page.
-        // so here we probe it explicitly when needed.
-        for i in (sig.params().len()..n)
-            .step_by(NATIVE_PAGE_SIZE / 8)
-            .skip(1)
-        {
-            self.machine.zero_location(Size::S64, locations[i])?;
-            self.ensure_output_size_within_limit()?;
-        }
+        emit_stack_probe(self, 0, static_area_size)?;
 
         self.machine.extend_stack(static_area_size as _)?;
 
@@ -609,7 +624,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 .init_stack_loc(init_stack_loc_cnt, last_stack_loc)?;
         }
 
-        // Add the size of all locals allocated to stack.
+        // Add the size of all locals allocated to stack - already probed above.
         self.stack_offset += static_area_size - callee_saved_regs_size;
 
         Ok(locations)
@@ -772,7 +787,14 @@ impl<'a, M: Machine> FuncGen<'a, M> {
             .iter()
             .map(|(loc, _)| (*loc, CanonicalizeType::None))
             .collect_vec();
-        let extra_return_values = (0..return_value_sizes.len().saturating_sub(stack_params.len()))
+        let extra_return_value_count = return_value_sizes.len().saturating_sub(stack_params.len());
+        let stack_offset = self.stack_offset.get();
+        emit_stack_probe(
+            self,
+            stack_offset,
+            stack_offset + extra_return_value_count * 8,
+        )?;
+        let extra_return_values = (0..extra_return_value_count)
             .map(|_| -> Result<_, CompileError> {
                 Ok((self.acquire_location_on_stack()?, CanonicalizeType::None))
             })
@@ -826,6 +848,14 @@ impl<'a, M: Machine> FuncGen<'a, M> {
         if stack_unaligned != 0 {
             stack_offset += 16 - stack_unaligned;
         }
+        // The lowest part of the area allocated here holds the callee's return slots and so probe it explicitly.
+        let saved_registers_end =
+            self.stack_offset.get().next_multiple_of(M::STACK_ALIGNMENT) + used_stack;
+        emit_stack_probe(
+            self,
+            saved_registers_end,
+            saved_registers_end + stack_offset,
+        )?;
         self.machine.extend_stack(stack_offset as u32)?;
 
         #[allow(clippy::type_complexity)]
@@ -968,6 +998,8 @@ impl<'a, M: Machine> FuncGen<'a, M> {
 
         // simulate "red zone" if not supported by the platform
         self.add_assembly_comment(AssemblyComment::RedZone);
+        let stack_offset = self.stack_offset.get();
+        emit_stack_probe(self, stack_offset, stack_offset + RED_ZONE_SIZE)?;
         self.stack_offset += RED_ZONE_SIZE;
         self.machine.extend_stack(RED_ZONE_SIZE as u32)?;
 
@@ -3803,9 +3835,8 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                     }
                     self.machine.emit_ret()?;
                 } else {
-                    let released = &self.value_stack.clone()[frame.value_stack_depth_after()..];
-                    self.release_locations(released)?;
-                    self.value_stack.truncate(frame.value_stack_depth_after());
+                    let released = self.value_stack.split_off(frame.value_stack_depth_after());
+                    self.release_locations(&released)?;
 
                     if !matches!(frame.state, ControlState::Loop) {
                         self.machine.emit_label(frame.label)?;

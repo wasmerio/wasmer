@@ -4,7 +4,7 @@ use crate::{
     codegen_error,
     common_decl::Size,
     location::{Location as AbstractLocation, Reg},
-    machine::MaybeImmediate,
+    machine::{MaybeImmediate, NATIVE_PAGE_SIZE},
     machine_riscv::{ImmType, RISCV_RETURN_VALUE_REGISTERS},
     output_reporter::ChunkedOutputReporter,
     riscv_decl::{ArgumentRegisterAllocator, RiscvRegister},
@@ -92,7 +92,8 @@ pub enum AtomicBinaryOp {
 }
 
 /// Scratch register used in function call trampolines.
-const SCRATCH_REG: GPR = GPR::X28;
+pub(crate) const SCRATCH_REG: GPR = GPR::X28;
+pub(crate) const SCRATCH2_REG: GPR = GPR::X29;
 
 /// Emitter trait for RISC-V.
 #[allow(unused)]
@@ -1747,6 +1748,39 @@ impl EmitterRiscv for Assembler {
     }
 }
 
+// Allocate and probe the stack frame one native page at a time. The
+// trampoline runs on the wasm stack and must not jump over its
+// one-page guard.
+fn allocate_stack_with_probe(
+    a: &mut Assembler,
+    output_reporter: &mut ChunkedOutputReporter<'_>,
+    stack_offset: u32,
+) -> Result<(), CompileError> {
+    // Intentionally emit stack probe more often, so that we don't need another scratch register.
+    const CHUNK_SIZE: usize = 0x800;
+    const _: () = assert!(CHUNK_SIZE <= NATIVE_PAGE_SIZE);
+
+    let mut remaining = stack_offset as usize;
+    while remaining != 0 {
+        let chunk = remaining.min(CHUNK_SIZE) as u32;
+        a.emit_sub(
+            Size::S64,
+            Location::GPR(GPR::Sp),
+            Location::Imm64(chunk as _),
+            Location::GPR(GPR::Sp),
+        )?;
+        a.emit_sd(
+            Size::S64,
+            Location::GPR(GPR::XZero),
+            Location::Memory(GPR::Sp, 0),
+        )?;
+        remaining -= chunk as usize;
+        output_reporter.check(a.offset().0)?;
+    }
+
+    Ok(())
+}
+
 pub fn gen_std_trampoline_riscv(
     sig: &FunctionType,
     _calling_convention: CallingConvention,
@@ -1775,15 +1809,11 @@ pub fn gen_std_trampoline_riscv(
         .results()
         .len()
         .saturating_sub(RISCV_RETURN_VALUE_REGISTERS.len());
-    let mut stack_offset = (stack_args + stack_return_slots) as u32 * 8;
+    let mut stack_offset = u32::try_from((stack_args + stack_return_slots) * 8)
+        .map_err(|_| CompileError::Codegen("Too many param/return values".to_string()))?;
     if stack_offset > 0 {
         stack_offset = stack_offset.next_multiple_of(16);
-        if ImmType::Bits12Subtraction.compatible_imm(stack_offset as _) {
-            dynasm!(a ; addi sp, sp, -(stack_offset as i32));
-        } else {
-            a.emit_mov_imm(Location::GPR(SCRATCH_REG), stack_offset as _)?;
-            dynasm!(a ; sub sp, sp, X(SCRATCH_REG));
-        }
+        allocate_stack_with_probe(&mut a, &mut output_reporter, stack_offset)?;
     }
 
     // Move arguments to their locations.
@@ -1811,33 +1841,11 @@ pub fn gen_std_trampoline_riscv(
             }
             _ => {
                 let args_offset = (i * 16) as i32;
-                let arg_location = if ImmType::Bits12.compatible_imm(args_offset as i64) {
-                    Location::Memory(args, args_offset)
-                } else {
-                    a.emit_mov_imm(Location::GPR(SCRATCH_REG), args_offset as i64)?;
-                    a.emit_add(
-                        Size::S64,
-                        Location::GPR(args),
-                        Location::GPR(SCRATCH_REG),
-                        Location::GPR(SCRATCH_REG),
-                    )?;
-                    Location::Memory(SCRATCH_REG, 0)
-                };
+                let arg_location = mem_addr_with_immediate(&mut a, args, args_offset, SCRATCH_REG)?;
                 a.emit_ld(sz, false, Location::GPR(SCRATCH_REG), arg_location)?;
 
                 let arg_dest_location =
-                    if ImmType::Bits12.compatible_imm(caller_stack_offset as i64) {
-                        Location::Memory(GPR::Sp, caller_stack_offset)
-                    } else {
-                        a.emit_mov_imm(Location::GPR(GPR::X29), caller_stack_offset as i64)?;
-                        a.emit_add(
-                            Size::S64,
-                            Location::GPR(GPR::X29),
-                            Location::GPR(GPR::Sp),
-                            Location::GPR(GPR::X29),
-                        )?;
-                        Location::Memory(GPR::X29, 0)
-                    };
+                    mem_addr_with_immediate(&mut a, GPR::Sp, caller_stack_offset, SCRATCH2_REG)?;
                 a.emit_sd(sz, Location::GPR(SCRATCH_REG), arg_dest_location)?;
                 caller_stack_offset += 8;
             }
@@ -1854,20 +1862,19 @@ pub fn gen_std_trampoline_riscv(
         let src = if let Some(&reg) = RISCV_RETURN_VALUE_REGISTERS.get(i) {
             reg
         } else {
-            a.emit_ld(
-                Size::S64,
-                false,
-                Location::GPR(SCRATCH_REG),
-                Location::Memory(GPR::Sp, (n_stack_return_slots as u32 * 8) as _),
+            let addr = mem_addr_with_immediate(
+                &mut a,
+                GPR::Sp,
+                (n_stack_return_slots as u32 * 8) as i32,
+                SCRATCH2_REG,
             )?;
+            a.emit_ld(Size::S64, false, Location::GPR(SCRATCH_REG), addr)?;
             n_stack_return_slots += 1;
             SCRATCH_REG
         };
-        a.emit_sd(
-            Size::S64,
-            Location::GPR(src),
-            Location::Memory(args, (i * 16) as _),
-        )?;
+        let offset = 16 * i as i32;
+        let addr = mem_addr_with_immediate(&mut a, args, offset, SCRATCH2_REG)?;
+        a.emit_sd(Size::S64, Location::GPR(src), addr)?;
         output_reporter.check(a.offset().0)?;
     }
 
@@ -1906,64 +1913,46 @@ pub fn gen_std_dynamic_import_trampoline_riscv(
     let mut a = Assembler::new(0);
     let mut output_reporter = ChunkedOutputReporter::new(progress_callback);
     // Allocate argument array.
-    let stack_offset: usize = 16 * std::cmp::max(sig.params().len(), sig.results().len());
+    let stack_offset =
+        u32::try_from(16 * std::cmp::max(sig.params().len(), sig.results().len()))
+            .map_err(|_| CompileError::Codegen("Too many param/return values".to_string()))?;
 
-    // Save RA and the scratch register
+    // Save RA (second push needed for 16B stack alignment)
     a.emit_push(Size::S64, Location::GPR(GPR::X1))?;
-    a.emit_push(Size::S64, Location::GPR(SCRATCH_REG))?;
+    a.emit_push(Size::S64, Location::GPR(GPR::XZero))?;
 
-    if stack_offset != 0 {
-        if ImmType::Bits12Subtraction.compatible_imm(stack_offset as _) {
-            a.emit_sub(
-                Size::S64,
-                Location::GPR(GPR::Sp),
-                Location::Imm64(stack_offset as _),
-                Location::GPR(GPR::Sp),
-            )?;
-        } else {
-            a.emit_mov_imm(Location::GPR(SCRATCH_REG), stack_offset as _)?;
-            a.emit_sub(
-                Size::S64,
-                Location::GPR(GPR::Sp),
-                Location::GPR(SCRATCH_REG),
-                Location::GPR(GPR::Sp),
-            )?;
-        }
-    }
+    allocate_stack_with_probe(&mut a, &mut output_reporter, stack_offset)?;
 
     // Copy arguments.
     if !sig.params().is_empty() {
         let mut argalloc = ArgumentRegisterAllocator::default();
         argalloc.next(Type::I64).unwrap(); // skip VMContext
 
-        let mut stack_param_count: usize = 0;
+        let mut stack_param_count: u32 = 0;
 
         for (i, ty) in sig.params().iter().enumerate() {
             let source_loc = match argalloc.next(*ty)? {
                 Some(RiscvRegister::GPR(gpr)) => Location::GPR(gpr),
                 Some(RiscvRegister::FPR(fpr)) => Location::SIMD(fpr),
                 None => {
-                    a.emit_ld(
-                        Size::S64,
-                        false,
-                        Location::GPR(SCRATCH_REG),
-                        Location::Memory(GPR::Sp, (stack_offset + 16 + stack_param_count) as _),
+                    let arg_location = mem_addr_with_immediate(
+                        &mut a,
+                        GPR::Sp,
+                        // We push 2 values onto the stack (16B).
+                        (stack_offset + stack_param_count + 16) as _,
+                        SCRATCH_REG,
                     )?;
+                    a.emit_ld(Size::S64, false, Location::GPR(SCRATCH_REG), arg_location)?;
                     stack_param_count += 8;
                     Location::GPR(SCRATCH_REG)
                 }
             };
-            a.emit_sd(
-                Size::S64,
-                source_loc,
-                Location::Memory(GPR::Sp, (i * 16) as _),
-            )?;
+            let dest_loc = mem_addr_with_immediate(&mut a, GPR::Sp, (i * 16) as _, SCRATCH2_REG)?;
+            a.emit_sd(Size::S64, source_loc, dest_loc)?;
             // Zero upper 64 bits.
-            a.emit_sd(
-                Size::S64,
-                Location::GPR(GPR::XZero),
-                Location::Memory(GPR::Sp, (i * 16 + 8) as _),
-            )?;
+            let dest_loc =
+                mem_addr_with_immediate(&mut a, GPR::Sp, (i * 16 + 8) as _, SCRATCH2_REG)?;
+            a.emit_sd(Size::S64, Location::GPR(GPR::XZero), dest_loc)?;
             output_reporter.check(a.offset().0)?;
         }
     }
@@ -2017,7 +2006,7 @@ pub fn gen_std_dynamic_import_trampoline_riscv(
             )?;
         }
     }
-    a.emit_pop(Size::S64, Location::GPR(SCRATCH_REG))?;
+    a.emit_pop(Size::S64, Location::GPR(GPR::XZero))?;
     a.emit_pop(Size::S64, Location::GPR(GPR::X1))?;
 
     // Return.
@@ -2186,5 +2175,25 @@ pub fn gen_import_call_trampoline_riscv(
         alignment: None,
         bytes: section_body,
         relocations: vec![],
+    })
+}
+
+fn mem_addr_with_immediate(
+    a: &mut VecAssembler<RiscvRelocation>,
+    base: GPR,
+    offset: i32,
+    scratch_reg: GPR,
+) -> Result<Location, CompileError> {
+    Ok(if ImmType::Bits12.compatible_imm(i64::from(offset)) {
+        Location::Memory(base, offset)
+    } else {
+        a.emit_mov_imm(Location::GPR(scratch_reg), i64::from(offset))?;
+        a.emit_add(
+            Size::S64,
+            Location::GPR(base),
+            Location::GPR(scratch_reg),
+            Location::GPR(scratch_reg),
+        )?;
+        Location::Memory(scratch_reg, 0)
     })
 }
