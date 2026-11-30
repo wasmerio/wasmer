@@ -1830,6 +1830,104 @@ fn llvm_static_memory_with_m0() -> Result<()> {
     static_memory_calls(true)
 }
 
+#[compiler_test(issues)]
+fn i32_clz_ctz_after_i64_wrap(config: crate::Config) -> Result<()> {
+    let mut store = if config.compiler == crate::Compiler::Singlepass {
+        use wasmer::sys::{CpuFeature, EngineBuilder, Target};
+
+        let target = Target::default();
+        let mut cpu_features = *target.cpu_features();
+        cpu_features.remove(CpuFeature::LZCNT);
+        let target = Target::new(target.triple().clone(), cpu_features);
+        let compiler = config.compiler_config(
+            config.canonicalize_nans,
+            config.allow_unaligned_memory_accesses,
+        );
+        let engine = EngineBuilder::new(compiler)
+            .set_target(Some(target))
+            .engine();
+        Store::new(engine)
+    } else {
+        config.store()
+    };
+    let wat = r#"
+    (module
+      (type (;0;) (func (param i64) (result i32)))
+      (export "clz" (func 0))
+      (export "ctz" (func 1))
+      (func (;0;) (type 0) (param $x i64) (result i32)
+        (local $t i32)
+        i64.const 1
+        i64.const 2
+        i64.const 3
+        i64.const 4
+        local.get $x
+        drop
+        local.get $x
+        drop
+        local.get $x
+        drop
+        local.get $x
+        drop
+        drop
+        drop
+        drop
+        drop
+        local.get $x
+        local.get $x
+        local.get $x
+        local.get $x
+        local.get $x
+        i32.wrap_i64
+        local.set $t
+        drop
+        drop
+        drop
+        drop
+        local.get $t
+        i32.clz
+      )
+      (func (;1;) (type 0) (param $x i64) (result i32)
+        (local $t i32)
+        local.get $x
+        local.get $x
+        local.get $x
+        local.get $x
+        local.get $x
+        i32.wrap_i64
+        local.set $t
+        drop
+        drop
+        drop
+        drop
+        local.get $t
+        i32.ctz
+      )
+    )
+    "#;
+    let module = Module::new(&store, wat)?;
+    let instance = Instance::new(&mut store, &module, &imports! {})?;
+    let clz: TypedFunction<i64, i32> = instance.exports.get_typed_function(&store, "clz")?;
+    let ctz: TypedFunction<i64, i32> = instance.exports.get_typed_function(&store, "ctz")?;
+
+    for upper in [0_u64, 1, 0x8000_0000, 0xffff_ffff] {
+        for lower in [0_u32, 1, 2, 0x8000_0000, 0xffff_ffff] {
+            let input = ((upper << 32) | u64::from(lower)) as i64;
+            assert_eq!(
+                clz.call(&mut store, input)?,
+                lower.leading_zeros() as i32,
+                "clz({input:#x})"
+            );
+            assert_eq!(
+                ctz.call(&mut store, input)?,
+                lower.trailing_zeros() as i32,
+                "ctz({input:#x})"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[compiler_test(control_flow)]
 fn implicit_else_reclaims_inputs(config: crate::Config) -> Result<()> {
     for param_count in [0, 1, 2] {
