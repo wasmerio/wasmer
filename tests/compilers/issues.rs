@@ -689,6 +689,122 @@ fn issue_memory_atomic_notify_stack_offset(mut config: crate::Config) -> Result<
     Ok(())
 }
 
+#[compiler_test(issues)]
+fn atomic_cmpxchg(mut config: crate::Config) -> Result<()> {
+    let mut features = config.features.clone().unwrap_or_default();
+    features.threads(true);
+    config.set_features(features);
+
+    let mut store = config.store();
+    let wat = r#"
+    (module
+      (memory 1)
+      (global $g (mut i32) (i32.const 0))
+      (func (export "f") (param $addr i32) (param $exp i32) (param $new i32) (result i32)
+        (local $old i32)
+        (i32.store (i32.const 16) (i32.const 42))
+        (global.get $g) (global.get $g) (global.get $g) (global.get $g) ;; R8..R11 busy
+        (local.set $old
+          (i32.atomic.rmw.cmpxchg (local.get $addr) (local.get $exp) (local.get $new)))
+        drop drop drop drop
+        (i32.add (i32.mul (local.get $old) (i32.const 1000)) (i32.load (i32.const 16)))))
+    "#;
+
+    let module = Module::new(&store, wat)?;
+    let instance = Instance::new(&mut store, &module, &imports! {})?;
+    let f: TypedFunction<(i32, i32, i32), i32> =
+        instance.exports.get_typed_function(&store, "f")?;
+
+    assert_eq!(f.call(&mut store, 0, 0, 7)?, 0_42);
+    assert_eq!(f.call(&mut store, 0, 0, 9)?, 7_042);
+    assert_eq!(f.call(&mut store, 0, 7, 11)?, 7_042);
+    assert_eq!(f.call(&mut store, 0, 11, 0)?, 11_042);
+
+    Ok(())
+}
+
+#[compiler_test(issues)]
+fn atomic_rmw_add_race(mut config: crate::Config) -> Result<()> {
+    const THREADS: i32 = 8;
+    const ITERS_PER_THREAD: i32 = 1_000_000;
+    const MEMORY_PAGES: usize = 64;
+    const MEMORY_SIZE: usize = MEMORY_PAGES * WASM_PAGE_SIZE;
+
+    let mut features = config.features.clone().unwrap_or_default();
+    features.threads(true);
+    config.set_features(features);
+
+    let wat = r#"
+    (module
+      (import "env" "memory" (memory 64 64 shared))
+      (func (export "add")
+        (local $i i32)
+        (local.set $i (i32.const 1000000))
+        (loop $add
+          (drop (i32.atomic.rmw.add (i32.const 1024) (i32.const 4)))
+          (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+          (br_if $add (local.get $i))))
+      (func (export "or_zero")
+        (local $i i32) (local $z i32)
+        (local.set $i (i32.const 10000000))
+        (loop $or
+          (drop (i32.atomic.rmw.or (i32.const 1024) (local.get $z)))
+          (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+          (br_if $or (local.get $i)))))
+    "#;
+
+    let mut store = config.store();
+    let memory = Memory::new(
+        &mut store,
+        MemoryType::new(MEMORY_PAGES as u32, Some(MEMORY_PAGES as u32), true),
+    )?;
+    let shared_memory = memory.as_shared(&store).context("memory is not shared")?;
+
+    std::thread::scope(|s| {
+        for export in std::iter::repeat_n("add", THREADS as usize)
+            .chain(std::iter::repeat_n("or_zero", THREADS as usize))
+        {
+            let config = config.clone();
+            let shared_memory = shared_memory.clone();
+            s.spawn(move || {
+                let result: Result<()> = (|| {
+                    let mut store = config.store();
+                    let module = Module::new(&store, wat)?;
+                    let memory = shared_memory.attach(&mut store);
+                    let imports = imports! {
+                        "env" => {
+                            "memory" => memory,
+                        }
+                    };
+                    let instance = Instance::new(&mut store, &module, &imports)?;
+                    let function = instance
+                        .exports
+                        .get_typed_function::<(), ()>(&store, export)?;
+                    function.call(&mut store)?;
+                    Ok(())
+                })();
+                result.unwrap();
+            });
+        }
+    });
+
+    let view = memory.view(&store);
+    let mut counter = [0; 4];
+    view.read(1024, &mut counter)?;
+    let good = i32::from_le_bytes(counter);
+    assert_eq!(good, THREADS * ITERS_PER_THREAD * 4);
+
+    let mut scan = vec![0; MEMORY_SIZE];
+    view.read(0, &mut scan)?;
+    // Skip place where we accumulated the value.
+    scan[1024..1028].fill(0);
+    // Check the rest of the memory is not accidentally modified.
+    let bad = scan.iter().filter(|byte| **byte != 0).count() as i32;
+    assert_eq!(bad, 0);
+
+    Ok(())
+}
+
 fn gen_wat_sum_function(arguments: usize) -> String {
     assert!(arguments > 0);
     let arg_types = std::iter::repeat_n("i64", arguments).collect_vec();
