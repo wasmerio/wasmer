@@ -1,4 +1,4 @@
-use std::any::Any;
+use std::{any::Any, cell::RefCell, collections::HashMap};
 
 use crate::js::utils::js_handle::JsHandle;
 use js_sys::{Array, Function as JsFunction, Reflect, Symbol};
@@ -6,11 +6,33 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasmer_types::{FunctionType, RawValue, Type};
 
 fn type_key() -> Symbol {
-    Symbol::for_("wasmer.function-type")
+    thread_local! {
+        static KEY: Symbol = Symbol::for_("wasmer.function-type");
+    }
+    KEY.with(Symbol::clone)
 }
 
 fn encode_types(types: &[Type]) -> Array {
     Array::from_iter(types.iter().map(|ty| JsValue::from_f64(*ty as u8 as f64)))
+}
+
+/// Encodes `ty` once per thread: instantiation annotates every exported
+/// function, and most of them share a few types.
+fn encode_type(ty: &FunctionType) -> Array {
+    thread_local! {
+        static ENCODED: RefCell<HashMap<FunctionType, Array>> = RefCell::default();
+    }
+    ENCODED.with_borrow_mut(|encoded| {
+        if let Some(encoded) = encoded.get(ty) {
+            return encoded.clone();
+        }
+        let value = Array::of2(
+            &encode_types(ty.params()).into(),
+            &encode_types(ty.results()).into(),
+        );
+        encoded.insert(ty.clone(), value.clone());
+        value
+    })
 }
 
 fn decode_types(types: &Array) -> Option<Vec<Type>> {
@@ -50,11 +72,7 @@ impl VMFunction {
     }
 
     pub(crate) fn annotate_type(function: &JsFunction, ty: &FunctionType) {
-        let encoded = Array::of2(
-            &encode_types(ty.params()).into(),
-            &encode_types(ty.results()).into(),
-        );
-        let _ = Reflect::set(function, type_key().as_ref(), &encoded);
+        let _ = Reflect::set(function, type_key().as_ref(), &encode_type(ty));
     }
 
     pub(crate) fn type_from_js(function: &JsFunction) -> Option<FunctionType> {

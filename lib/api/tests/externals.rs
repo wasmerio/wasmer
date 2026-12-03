@@ -123,6 +123,38 @@ fn table_get() -> Result<(), String> {
 }
 
 #[engine_test]
+fn table_get_function_types() -> Result<(), String> {
+    let mut store = Store::default();
+    let module = Module::new(
+        &store,
+        r#"(module
+            (table (export "table") 3 funcref)
+            (elem (i32.const 0) $a $b $c)
+            (func $a (export "a") (param i32) (result i32) local.get 0)
+            (func $b (export "b") (param i32) (result i32) local.get 0)
+            (func $c (export "c") (param i64 f32)))"#,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    let instance =
+        Instance::new(&mut store, &module, &Imports::new()).map_err(|e| format!("{e:?}"))?;
+    let table = instance
+        .exports
+        .get_table("table")
+        .map_err(|e| format!("{e:?}"))?;
+
+    let same = FunctionType::new(vec![Type::I32], vec![Type::I32]);
+    let other = FunctionType::new(vec![Type::I64, Type::F32], vec![]);
+    for (index, expected) in [(0, &same), (1, &same), (2, &other)] {
+        let Some(Value::FuncRef(Some(function))) = table.get(&mut store, index) else {
+            return Err(format!("no function at table index {index}"));
+        };
+        assert_eq!(&function.ty(&store), expected);
+    }
+
+    Ok(())
+}
+
+#[engine_test]
 #[cfg_attr(
     feature = "v8-default",
     ignore = "extern refs are not supported by the default v8 backend"
