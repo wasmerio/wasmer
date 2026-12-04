@@ -13,20 +13,20 @@ rust-version.workspace = true
 version.workspace = true
 
 [dependencies]
-wasmer = { path = "../api", version = "=7.6.0-rc.1", default-features = false }
+wasmer = { path = "../api", version = "=7.6.0", default-features = false }
 
 [dev-dependencies]
 anyhow.workspace = true
 
 [target.'cfg(not(target_os = "windows"))'.dev-dependencies]
-wasmer = { path = "../api", version = "=7.6.0-rc.1", default-features = false, features = [
+wasmer = { path = "../api", version = "=7.6.0", default-features = false, features = [
   "sys",
   "cranelift",
   "wat",
 ] }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
-wasmer = { path = "../api", version = "=7.6.0-rc.1", default-features = false, features = [
+wasmer = { path = "../api", version = "=7.6.0", default-features = false, features = [
   "sys",
   "v8",
   "wat",
