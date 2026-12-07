@@ -8,6 +8,7 @@ extern crate compiler_test_derive;
 mod artifact;
 mod config;
 mod deterministic;
+mod float_control;
 mod imports;
 mod issues;
 #[cfg(feature = "middlewares")]

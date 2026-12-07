@@ -1219,18 +1219,20 @@ impl MachineARM64 {
 
     fn set_default_nan(&mut self) -> Result<GPR, CompileError> {
         // Return registers may already be populated. Keep the saved FPCR out of
-        // the temp pool and X17, which move_location uses as scratch.
-        let old_fpcr = GPR::X16;
-        self.assembler.emit_read_fpcr(old_fpcr)?;
+        // the temp pool and SCRATCH_REG, which move_location uses.
+        const OLD_FPCR: GPR = GPR::X17;
+        const _: () = assert!(OLD_FPCR as u8 != SCRATCH_REG as u8);
+
+        self.assembler.emit_read_fpcr(OLD_FPCR)?;
         // DN is bit 25 of FPCR.
         self.assembler.emit_or(
             Size::S64,
-            Location::GPR(old_fpcr),
+            Location::GPR(OLD_FPCR),
             Location::Imm64(1 << 25),
             Location::GPR(SCRATCH_REG),
         )?;
         self.assembler.emit_write_fpcr(SCRATCH_REG)?;
-        Ok(old_fpcr)
+        Ok(OLD_FPCR)
     }
     fn set_trap_enabled(&mut self, temps: &mut Vec<GPR>) -> Result<GPR, CompileError> {
         // temporarily set FPCR to DefaultNan
