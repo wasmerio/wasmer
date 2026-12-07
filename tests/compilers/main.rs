@@ -8,6 +8,7 @@ extern crate compiler_test_derive;
 mod artifact;
 mod config;
 mod deterministic;
+#[cfg(target_arch = "aarch64")]
 mod float_control;
 mod imports;
 mod issues;

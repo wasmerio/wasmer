@@ -1,84 +1,104 @@
-//! Compiled code must leave the thread's floating-point control state as it
-//! found it. That state outlives the call, so anything left behind changes the
-//! float results of whatever the thread runs next.
+//! Compiled code must leave FPCR, the thread's floating-point control
+//! register, as it found it. FPCR outlives the call, so anything left behind
+//! changes the float results of whatever the thread runs next.
+
+use std::arch::asm;
 
 use anyhow::Result;
+use itertools::iproduct;
 use wasmer::*;
 
-/// On aarch64, Singlepass computes `f64.max` in default-NaN mode, and
-/// `f32.demote_f64` keeps a NaN's payload only outside that mode.
-///
-/// NaN canonicalization stays off: it would replace the payload either way.
-#[compiler_test(float_control)]
-fn float_result_does_not_depend_on_earlier_calls(config: crate::Config) -> Result<()> {
-    let mut store = config.store();
-    let wat = r#"
-    (module
-      (func (export "demote") (param f64) (result f32)
-        local.get 0
-        f32.demote_f64)
-      (func (export "max") (param f64 f64) (result f64)
-        local.get 0
-        local.get 1
-        f64.max))
-    "#;
-    let module = Module::new(&store, wat)?;
-    let instance = Instance::new(&mut store, &module, &imports! {})?;
-    let demote = instance.exports.get_function("demote")?;
-    let max = instance.exports.get_function("max")?;
-    let nan_with_payload = [Value::F64(f64::from_bits(0xFFFB_6A69_0184_0FC0))];
-
-    let before = demote.call(&mut store, &nan_with_payload)?[0].unwrap_f32();
-    max.call(&mut store, &[Value::F64(1.0), Value::F64(2.0)])?;
-    let after = demote.call(&mut store, &nan_with_payload)?[0].unwrap_f32();
-
-    assert_eq!(
-        before.to_bits(),
-        after.to_bits(),
-        "f32.demote_f64 of the same NaN changed after an unrelated f64.max"
-    );
-    Ok(())
+fn read_fpcr() -> u64 {
+    let value: u64;
+    unsafe {
+        asm!("mrs {}, fpcr", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
 }
 
-#[cfg(target_arch = "aarch64")]
-mod fpcr {
-    use std::arch::asm;
+fn write_fpcr(value: u64) {
+    unsafe {
+        asm!("msr fpcr, {}", in(reg) value, options(nomem, nostack, preserves_flags));
+    }
+}
 
-    use anyhow::Result;
-    use itertools::iproduct;
-    use wasmer::*;
+/// Where the result of the instruction under test goes.
+#[derive(Clone, Copy, Debug)]
+enum Placement {
+    Register,
+    /// A local that Singlepass can only reach through its scratch register.
+    FarLocal,
+    /// The same, with the result first spilled to the stack as well.
+    SpilledToFarLocal,
+}
 
-    fn read_fpcr() -> u64 {
-        let value: u64;
-        unsafe {
-            asm!("mrs {}, fpcr", out(reg) value, options(nomem, nostack, preserves_flags));
+/// An exported function that applies `instruction` to its parameters.
+fn wat_func(instruction: &str, params: &[&str], result: &str, placement: Placement) -> String {
+    // More locals than fit in registers plus the 256 bytes of stack that are
+    // addressable directly, and more float values than there are registers to
+    // hold them.
+    const LOCALS: usize = 64;
+    const VALUES: usize = 32;
+
+    let far_local = params.len() + LOCALS - 1;
+    let args: String = (0..params.len())
+        .map(|i| format!("local.get {i} "))
+        .collect();
+    let body = match placement {
+        Placement::Register => format!("{args}{instruction}"),
+        Placement::FarLocal => {
+            format!("{args}{instruction} local.set {far_local} local.get {far_local}")
         }
-        value
-    }
+        Placement::SpilledToFarLocal => format!(
+            "{fill}{args}{instruction} local.set {far_local} {unfill}local.get {far_local}",
+            fill = format!("local.get 0 {}.neg ", params[0]).repeat(VALUES),
+            unfill = "drop ".repeat(VALUES),
+        ),
+    };
+    format!(
+        "(func (export \"{instruction} {placement:?}\") (param {params}) (result {result})
+           (local {locals}) {body})\n",
+        params = params.join(" "),
+        locals = format!("{result} ").repeat(LOCALS),
+    )
+}
 
-    fn write_fpcr(value: u64) {
-        unsafe {
-            asm!("msr fpcr, {}", in(reg) value, options(nomem, nostack, preserves_flags));
+/// Every instruction that changes FPCR while it runs, with every placement,
+/// with and without NaN canonicalization: those whose NaN result is
+/// canonicalized, `min` and `max`, and the trapping float-to-integer
+/// truncations.
+#[compiler_test(float_control)]
+fn float_instructions_preserve_fpcr(config: crate::Config) -> Result<()> {
+    let mut wat = String::from("(module\n");
+    let mut add = |instruction: &str, params: &[&str], result: &str| {
+        for placement in [
+            Placement::Register,
+            Placement::FarLocal,
+            Placement::SpilledToFarLocal,
+        ] {
+            wat += &wat_func(instruction, params, result, placement);
+        }
+    };
+    for ty in ["f32", "f64"] {
+        for op in ["ceil", "floor", "trunc", "nearest", "sqrt"] {
+            add(&format!("{ty}.{op}"), &[ty], ty);
+        }
+        for op in ["add", "sub", "mul", "div", "min", "max"] {
+            add(&format!("{ty}.{op}"), &[ty, ty], ty);
+        }
+        for (int, sign) in iproduct!(["i32", "i64"], ["s", "u"]) {
+            add(&format!("{int}.trunc_{ty}_{sign}"), &[ty], int);
         }
     }
+    add("f32.demote_f64", &["f64"], "f32");
+    add("f64.promote_f32", &["f32"], "f64");
+    wat.push(')');
 
-    /// An exported function that applies `instruction` to its parameters.
-    fn wat_func(instruction: &str, params: &[&str], result: &str) -> String {
-        let args: String = (0..params.len())
-            .map(|i| format!("local.get {i} "))
-            .collect();
-        format!(
-            "(func (export \"{instruction}\") (param {}) (result {result}) {args}{instruction})\n",
-            params.join(" ")
-        )
-    }
-
-    /// Calls every exported function of `wat` and checks that FPCR is the same
-    /// before and after.
-    fn assert_exports_preserve_fpcr(mut config: crate::Config, wat: &str) -> Result<()> {
-        config.set_nan_canonicalization(true);
+    for canonicalize_nans in [false, true] {
+        let mut config = config.clone();
+        config.set_nan_canonicalization(canonicalize_nans);
         let mut store = config.store();
-        let module = Module::new(&store, wat)?;
+        let module = Module::new(&store, &wat)?;
         let instance = Instance::new(&mut store, &module, &imports! {})?;
 
         for export in module.exports().functions() {
@@ -107,66 +127,11 @@ mod fpcr {
                 assert_eq!(
                     after,
                     initial,
-                    "{} left FPCR at {after:#x}, was {initial:#x}",
+                    "{} left FPCR at {after:#x}, was {initial:#x} (canonicalize_nans: {canonicalize_nans})",
                     export.name()
                 );
             }
         }
-        Ok(())
     }
-
-    /// The instructions that change FPCR while they run: those whose NaN
-    /// result is canonicalized, and the float-to-integer truncations.
-    #[compiler_test(float_control)]
-    fn float_instructions_preserve_fpcr(config: crate::Config) -> Result<()> {
-        let mut wat = String::from("(module\n");
-        for ty in ["f32", "f64"] {
-            for op in ["ceil", "floor", "trunc", "nearest", "sqrt"] {
-                wat += &wat_func(&format!("{ty}.{op}"), &[ty], ty);
-            }
-            for op in ["add", "sub", "mul", "div", "min", "max"] {
-                wat += &wat_func(&format!("{ty}.{op}"), &[ty, ty], ty);
-            }
-            for (int, op, sign) in iproduct!(["i32", "i64"], ["trunc", "trunc_sat"], ["s", "u"]) {
-                wat += &wat_func(&format!("{int}.{op}_{ty}_{sign}"), &[ty], int);
-            }
-        }
-        wat += &wat_func("f32.demote_f64", &["f64"], "f32");
-        wat += &wat_func("f64.promote_f32", &["f32"], "f64");
-        wat.push(')');
-
-        assert_exports_preserve_fpcr(config, &wat)
-    }
-
-    /// The same, with the result written to a stack slot that Singlepass can
-    /// only reach through its scratch register.
-    #[compiler_test(float_control)]
-    fn far_stack_slots_preserve_fpcr(config: crate::Config) -> Result<()> {
-        // More locals than fit in registers plus the 256 bytes of stack that
-        // are addressable directly. The parameter is local 0.
-        const LAST_LOCAL: usize = 63;
-        let locals = "f64 ".repeat(LAST_LOCAL);
-
-        let mut wat = String::from("(module\n");
-        // With more float values below it than there are registers to hold
-        // them, the result is first spilled to the stack as well.
-        for (op, values_below) in [("add", 0), ("add", 32), ("min", 32), ("max", 32)] {
-            let fill = "local.get 0 f64.neg ".repeat(values_below);
-            let unfill = "drop ".repeat(values_below);
-            wat += &format!(
-                "(func (export \"f64.{op} above {values_below} values\") (param f64) (result f64)
-                   (local {locals})
-                   {fill}
-                   local.get 0
-                   local.get 0
-                   f64.{op}
-                   local.set {LAST_LOCAL}
-                   {unfill}
-                   local.get {LAST_LOCAL})\n"
-            );
-        }
-        wat.push(')');
-
-        assert_exports_preserve_fpcr(config, &wat)
-    }
+    Ok(())
 }
