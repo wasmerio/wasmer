@@ -1,6 +1,6 @@
 //#ExpectedStdout: posix_spawn open onto occupied fd test passed
 
-// Tests that posix_spawn can open a file on a descriptor that is already in use.
+// Tests that posix_spawn can open a file on a descriptor that is in use.
 //
 // - The parent opens one file on descriptor 10.
 // - It starts a child and asks for a second file on descriptor 10.
