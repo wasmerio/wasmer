@@ -221,8 +221,8 @@ impl crate::FileSystem for FileSystem {
         })
     }
 
-    // Without this the default says "unsupported", and WASIX then keeps the link in
-    // memory only: the new name is gone when the program ends.
+    // Creates the link on disk. Without this method, WASIX only keeps the link
+    // in memory, and it is lost when the program exits.
     fn hard_link(&self, source: &Path, target: &Path) -> Result<()> {
         let source = self.prepare_path(source)?;
         let target = self.prepare_path(target)?;
