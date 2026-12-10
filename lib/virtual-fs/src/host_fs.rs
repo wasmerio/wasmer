@@ -221,6 +221,15 @@ impl crate::FileSystem for FileSystem {
         })
     }
 
+    // Creates the link on disk. Without this method, WASIX only keeps the link
+    // in memory, and it is lost when the program exits.
+    fn hard_link(&self, source: &Path, target: &Path) -> Result<()> {
+        let source = self.prepare_path(source)?;
+        let target = self.prepare_path(target)?;
+
+        fs::hard_link(source, target).map_err(Into::into)
+    }
+
     fn remove_file(&self, path: &Path) -> Result<()> {
         let path = self.prepare_path(path)?;
 
