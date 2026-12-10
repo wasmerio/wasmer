@@ -240,6 +240,9 @@ pub(crate) fn apply_fd_op<M: MemorySize>(
                     .map_err(mem_error_to_wasi)?
             };
             name = env.state.fs.relative_path_to_absolute(name.to_owned());
+            // The child may already use this descriptor, for example as stdin.
+            // Close it so the file can be opened in its place.
+            let _ = env.state.fs.close_fd(op.fd);
             match path_open_internal(
                 env,
                 VIRTUAL_ROOT_FD,
