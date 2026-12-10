@@ -1,10 +1,10 @@
 //#ExpectedStdout: posix_spawn open onto occupied fd test passed
 
-// posix_spawn used to fail with EEXIST when an "open" file action targeted a
-// descriptor that was already open. It must replace that descriptor instead:
+// Tests that posix_spawn can open a file on a descriptor that is already in use.
 //
-//   parent: fd 10 reads "parent"
-//   child:  fd 10 reads "child", because of the file action
+// - The parent opens one file on descriptor 10.
+// - It starts a child and asks for a second file on descriptor 10.
+// - The child must read the second file. The parent must still read the first.
 
 #include <assert.h>
 #include <fcntl.h>
@@ -32,7 +32,7 @@ static void assert_target_fd_reads(const char* expected) {
   assert(strcmp(text, expected) == 0);
 }
 
-// Runs this program again as a child, with child_file opened on TARGET_FD.
+// Runs this program again as a child process that gets child_file on TARGET_FD.
 static void run_child(void) {
   posix_spawn_file_actions_t actions;
   assert(posix_spawn_file_actions_init(&actions) == 0);
@@ -55,7 +55,7 @@ static void run_child(void) {
 
 int main(int argc, char** argv) {
   if (argc > 1) {
-    // We are the child.
+    // This is the child. It must see the second file.
     assert_target_fd_reads("child");
     return 0;
   }
@@ -63,7 +63,7 @@ int main(int argc, char** argv) {
   write_file(parent_file, "parent");
   write_file(child_file, "child");
 
-  // Occupy TARGET_FD, so the file action has something to replace.
+  // Open the first file on TARGET_FD, so it is in use when we spawn.
   int fd = open(parent_file, O_RDONLY);
   assert(fd >= 0);
   assert(dup2(fd, TARGET_FD) == TARGET_FD);
@@ -71,7 +71,7 @@ int main(int argc, char** argv) {
 
   run_child();
 
-  // The file action must not change the parent's descriptor.
+  // The parent must still have its own file.
   assert_target_fd_reads("parent");
 
   printf("posix_spawn open onto occupied fd test passed\n");
