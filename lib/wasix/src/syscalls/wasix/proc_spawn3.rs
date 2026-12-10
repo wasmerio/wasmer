@@ -240,6 +240,8 @@ pub(crate) fn apply_fd_op<M: MemorySize>(
                     .map_err(mem_error_to_wasi)?
             };
             name = env.state.fs.relative_path_to_absolute(name.to_owned());
+            // POSIX: an already open descriptor is closed before the file is opened.
+            let _ = env.state.fs.close_fd(op.fd);
             match path_open_internal(
                 env,
                 VIRTUAL_ROOT_FD,
