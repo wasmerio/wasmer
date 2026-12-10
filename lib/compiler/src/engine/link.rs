@@ -114,7 +114,8 @@ fn apply_relocation(
         },
         RelocationKind::Arm64Call => unsafe {
             let (reloc_address, reloc_delta) = r.for_address(body, target_func_address as u64);
-            if (reloc_delta as i64).abs() >= 0x1000_0000 {
+            // 26 bits of instruction offset, signed: 128 MB either way.
+            if !(-0x800_0000..0x800_0000).contains(&(reloc_delta as i64)) {
                 panic!(
                     "Relocation to big for {:?} for {:?} with {:x}, current val {:x}",
                     r.kind(),

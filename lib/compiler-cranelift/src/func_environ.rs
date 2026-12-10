@@ -1683,7 +1683,9 @@ impl FuncEnvironment<'_> {
         Ok(func.import_function(ir::ExtFuncData {
             name,
             signature,
-            colocated: true,
+            // An AArch64 `bl` reaches 128 MB, and a large module has more code than
+            // that. There, load the address and call through a register.
+            colocated: !matches!(self.architecture, Architecture::Aarch64(_)),
             patchable: false,
         }))
     }
