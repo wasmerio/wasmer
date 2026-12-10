@@ -248,10 +248,12 @@ impl Cranelift {
     /// Whether compiled code calls functions with direct jumps.
     ///
     /// AArch64 direct jumps only reach 128 MB, which large modules exceed.
-    /// Position-independent code still uses them, because Wasmer does not
-    /// support the relocations that indirect calls need there.
+    /// Position-independent code and native artifacts still use them, because
+    /// their linkers do not support the relocations that indirect calls need.
     pub(crate) fn use_direct_calls(&self, target: &Target) -> bool {
-        self.enable_pic || !matches!(target.triple().architecture, Architecture::Aarch64(_))
+        self.enable_pic
+            || self.experimental_artifact
+            || !matches!(target.triple().architecture, Architecture::Aarch64(_))
     }
 
     /// Generates the flags for the compiler
