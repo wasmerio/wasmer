@@ -1683,8 +1683,8 @@ impl FuncEnvironment<'_> {
         Ok(func.import_function(ir::ExtFuncData {
             name,
             signature,
-            // An AArch64 `bl` reaches 128 MB, and a large module has more code than
-            // that. There, load the address and call through a register.
+            // A colocated function is called with a direct jump. On AArch64 that only
+            // reaches 128 MB, so large modules need an indirect call there.
             colocated: !matches!(self.architecture, Architecture::Aarch64(_)),
             patchable: false,
         }))

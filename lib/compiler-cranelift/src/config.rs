@@ -263,8 +263,8 @@ impl Cranelift {
             flags.enable("is_pic").expect("should be a valid flag");
         }
 
-        // These trampolines are always reachable through short jumps, except on
-        // AArch64, where a short jump reaches 128 MB only.
+        // Call libcall trampolines directly. AArch64 is excluded because its direct
+        // calls only reach 128 MB, and large modules are bigger than that.
         if !matches!(target.triple().architecture, Architecture::Aarch64(_)) {
             flags
                 .enable("use_colocated_libcalls")
