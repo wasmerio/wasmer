@@ -196,6 +196,8 @@ impl CraneliftCompiler {
             }
         };
 
+        let direct_calls = self.config.use_direct_calls(target);
+
         // The `compile_function` closure is used for both the sequential and
         // parallel compilation paths to avoid code duplication.
         let compile_function = |func_translator: &mut FuncTranslator,
@@ -216,6 +218,7 @@ impl CraneliftCompiler {
                 memory_styles,
                 table_styles,
             )?;
+            func_env.direct_calls = direct_calls;
             context.func.name = match get_function_name(&mut context.func, func_index) {
                 ExternalName::User(nameref) => {
                     if context.func.params.user_named_funcs().is_valid(nameref) {

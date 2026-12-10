@@ -245,6 +245,15 @@ impl Cranelift {
         builder.finish(self.flags(target))
     }
 
+    /// Whether compiled code calls functions with direct jumps.
+    ///
+    /// AArch64 direct jumps only reach 128 MB, which large modules exceed.
+    /// Position-independent code still uses them, because Wasmer does not
+    /// support the relocations that indirect calls need there.
+    pub(crate) fn use_direct_calls(&self, target: &Target) -> bool {
+        self.enable_pic || !matches!(target.triple().architecture, Architecture::Aarch64(_))
+    }
+
     /// Generates the flags for the compiler
     pub fn flags(&self, target: &Target) -> settings::Flags {
         let mut flags = settings::builder();
@@ -263,9 +272,8 @@ impl Cranelift {
             flags.enable("is_pic").expect("should be a valid flag");
         }
 
-        // Call libcall trampolines directly. AArch64 is excluded because its direct
-        // calls only reach 128 MB, and large modules are bigger than that.
-        if !matches!(target.triple().architecture, Architecture::Aarch64(_)) {
+        // Libcall trampolines are called the same way as functions.
+        if self.use_direct_calls(target) {
             flags
                 .enable("use_colocated_libcalls")
                 .expect("should be a valid flag");
