@@ -255,7 +255,11 @@ fn extract_dependency_parts(dep: &str) -> Option<(&str, &str)> {
         !matches!(c, 'a'..='z' | 'A'..='Z' | '_' | '-' | '0'..='9')
     }
 
-    if namespace.contains(invalid_char) || package_name.contains(invalid_char) {
+    if namespace.is_empty()
+        || package_name.is_empty()
+        || namespace.contains(invalid_char)
+        || package_name.contains(invalid_char)
+    {
         None
     } else {
         Some((namespace, package_name))
@@ -1202,6 +1206,20 @@ mod tests {
         insta::with_settings! {
             { description => wasmer_toml },
             { insta::assert_yaml_snapshot!(&transformed); }
+        }
+    }
+
+    #[test]
+    fn transform_manifest_rejects_empty_dependency_components() {
+        let temp = TempDir::new().unwrap();
+        for name in ["ns/", "/pkg", "/"] {
+            let wasmer_toml = format!("[dependencies]\n{name:?} = \"1.0.0\"");
+            let manifest: WasmerManifest = toml::from_str(&wasmer_toml).unwrap();
+
+            let error = wasmer_manifest_to_webc(&manifest, temp.path(), Strictness::Strict)
+                .expect_err("dependency namespace and package name must both be present");
+
+            assert!(matches!(error, ManifestError::InvalidDependency(dep) if dep == name));
         }
     }
 
