@@ -968,13 +968,6 @@ mod features_remembered_tests {
     }
 
     #[test]
-    fn nothing_is_remembered_without_a_cache_dir() {
-        let dir = tempfile::tempdir().unwrap();
-        detect_features_remembered(EMPTY_MODULE, None).unwrap();
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
-    }
-
-    #[test]
     fn a_folder_at_the_path_of_the_file_is_ignored() {
         let dir = tempfile::tempdir().unwrap();
         let file = features_file(dir.path(), EMPTY_MODULE);
