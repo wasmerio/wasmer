@@ -623,6 +623,21 @@ impl WasiProcess {
         inner.memory = Some(memory.into());
     }
 
+    /// Fails every atomic wait on the shared memory of this process.
+    /// A thread blocked in a wait then traps and ends.
+    pub fn disable_atomics(&self) {
+        let inner = self.inner.0.lock().unwrap();
+        if let Some(memory) = &inner.memory {
+            if let Err(err) = memory.disable_atomics() {
+                tracing::trace!(
+                    pid=%inner.pid,
+                    error = &err as &dyn std::error::Error,
+                    "failed to disable atomics"
+                );
+            }
+        }
+    }
+
     /// Takes a snapshot of the process and disables journaling returning
     /// a future that can be waited on for the snapshot to complete
     ///
