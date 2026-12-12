@@ -1377,6 +1377,7 @@ impl WasiEnv {
                     // make waiters observe a successful exit.
                     process.terminate(process_exit_code);
                     process.signal_process(Signal::Sigquit);
+                    process.disable_atomics();
                 }
             })
         } else {
