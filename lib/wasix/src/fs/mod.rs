@@ -574,6 +574,12 @@ pub struct WasiFs {
     pub root_fs: WasiFsRoot,
     pub root_inode: InodeGuard,
     pub has_unioned: Mutex<HashSet<PackageId>>,
+    /// Directory listings that `fd_readdir` is reading, by fd. A large directory is read in many
+    /// calls, each continuing at the cookie of the one before, so one listing serves all of them.
+    /// A read at cookie 0 makes a new listing and a close of the fd drops it. Each entry holds the
+    /// inode of the directory, so that a reused fd number never serves another directory.
+    pub(crate) readdir_cache:
+        Mutex<HashMap<WasiFd, (Inode, std::sync::Arc<Vec<(String, Filetype, u64)>>)>>,
     ephemeral_symlinks: Arc<RwLock<HashMap<PathBuf, EphemeralSymlinkEntry>>>,
     /// Rights each preopen was configured with. Every path operation is capped
     /// by the ceiling of the preopen that owns what it resolves to, however
@@ -713,6 +719,7 @@ impl WasiFs {
             root_fs: self.root_fs.clone(),
             root_inode: self.root_inode.clone(),
             has_unioned: Mutex::new(self.has_unioned.lock().unwrap().clone()),
+            readdir_cache: Mutex::new(HashMap::new()),
             ephemeral_symlinks: self.ephemeral_symlinks.clone(),
             preopen_ceilings: RwLock::new(self.preopen_ceilings.read().unwrap().clone()),
             init_preopens: self.init_preopens.clone(),
@@ -874,6 +881,7 @@ impl WasiFs {
             root_fs: fs_backing,
             root_inode,
             has_unioned: Mutex::new(HashSet::new()),
+            readdir_cache: Mutex::new(HashMap::new()),
             ephemeral_symlinks: Arc::new(RwLock::new(HashMap::new())),
             preopen_ceilings: RwLock::new(Vec::new()),
             init_preopens: Default::default(),
@@ -2800,6 +2808,7 @@ impl WasiFs {
     ///
     /// Lock order: `fd_map` write, then inode read (never the reverse).
     pub(crate) fn close_fd_and_capture_flush(&self, fd: WasiFd) -> CloseFdOutcome {
+        self.readdir_cache.lock().unwrap().remove(&fd);
         let mut fd_map = self.fd_map.write().unwrap();
         Self::close_fd_locked(&mut fd_map, fd)
     }

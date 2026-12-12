@@ -40,52 +40,74 @@ pub fn fd_readdir<M: MemorySize>(
     }
     let mut buf_idx = 0usize;
 
-    let entries: Vec<(String, Filetype, u64)> = {
+    let cached = if cookie != 0 {
+        let ino = working_dir.inode.ino();
+        let cache = state.fs.readdir_cache.lock().unwrap();
+        cache
+            .get(&fd)
+            .filter(|(cached_ino, _)| *cached_ino == ino)
+            .map(|(_, listing)| listing.clone())
+    } else {
+        None
+    };
+    let entries: std::sync::Arc<Vec<(String, Filetype, u64)>> = {
         let guard = working_dir.inode.read();
         match guard.deref() {
             Kind::Dir { path, entries, .. } => {
                 trace!("reading dir {:?}", path);
-                // TODO: refactor this code
-                // we need to support multiple calls,
-                // simple and obviously correct implementation for now:
-                // maintain consistent order via lexacographic sorting
-                let fs_info = wasi_try_ok!(
-                    wasi_try_ok!(state.fs_read_dir(path))
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(fs_error_into_wasi_err)
-                );
-                let mut entry_vec = wasi_try_ok!(
-                    fs_info
-                        .into_iter()
-                        .map(|entry| {
-                            let filename = entry.file_name().to_string_lossy().to_string();
-                            trace!("getting file: {:?}", filename);
-                            let filetype = virtual_file_type_to_wasi_file_type(
-                                entry.file_type().map_err(fs_error_into_wasi_err)?,
-                            );
-                            Ok((
-                                filename, filetype, 0, // TODO: inode
-                            ))
-                        })
-                        .collect::<Result<Vec<(String, Filetype, u64)>, _>>()
-                );
-                let entry_names: std::collections::HashSet<_> =
-                    entry_vec.iter().map(|(name, _, _)| name.clone()).collect();
-                entry_vec.extend(
-                    entries
-                        .iter()
-                        .filter(|(name, _)| !entry_names.contains(*name))
-                        .map(|(name, inode)| {
-                            let stat = inode.stat.read().unwrap();
-                            (name.clone(), stat.st_filetype, stat.st_ino)
-                        }),
-                );
-                // adding . and .. special folders
-                // TODO: inode
-                entry_vec.push((".".to_string(), Filetype::Directory, 0));
-                entry_vec.push(("..".to_string(), Filetype::Directory, 0));
-                entry_vec.sort_by(|a, b| a.0.cmp(&b.0));
-                entry_vec
+                // A read that continues at a cookie uses the listing of the call before.
+                if let Some(listing) = cached {
+                    listing
+                } else {
+                    // TODO: refactor this code
+                    // we need to support multiple calls,
+                    // simple and obviously correct implementation for now:
+                    // maintain consistent order via lexacographic sorting
+                    let fs_info = wasi_try_ok!(
+                        wasi_try_ok!(state.fs_read_dir(path))
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(fs_error_into_wasi_err)
+                    );
+                    let mut entry_vec = wasi_try_ok!(
+                        fs_info
+                            .into_iter()
+                            .map(|entry| {
+                                let filename = entry.file_name().to_string_lossy().to_string();
+                                trace!("getting file: {:?}", filename);
+                                let filetype = virtual_file_type_to_wasi_file_type(
+                                    entry.file_type().map_err(fs_error_into_wasi_err)?,
+                                );
+                                Ok((
+                                    filename, filetype, 0, // TODO: inode
+                                ))
+                            })
+                            .collect::<Result<Vec<(String, Filetype, u64)>, _>>()
+                    );
+                    let entry_names: std::collections::HashSet<_> =
+                        entry_vec.iter().map(|(name, _, _)| name.clone()).collect();
+                    entry_vec.extend(
+                        entries
+                            .iter()
+                            .filter(|(name, _)| !entry_names.contains(*name))
+                            .map(|(name, inode)| {
+                                let stat = inode.stat.read().unwrap();
+                                (name.clone(), stat.st_filetype, stat.st_ino)
+                            }),
+                    );
+                    // adding . and .. special folders
+                    // TODO: inode
+                    entry_vec.push((".".to_string(), Filetype::Directory, 0));
+                    entry_vec.push(("..".to_string(), Filetype::Directory, 0));
+                    entry_vec.sort_by(|a, b| a.0.cmp(&b.0));
+                    let listing = std::sync::Arc::new(entry_vec);
+                    state
+                        .fs
+                        .readdir_cache
+                        .lock()
+                        .unwrap()
+                        .insert(fd, (working_dir.inode.ino(), listing.clone()));
+                    listing
+                }
             }
             Kind::Root { entries } => {
                 trace!("reading root");
@@ -97,17 +119,19 @@ pub fn fd_readdir<M: MemorySize>(
                     entry_vec.sort_by(|a, b| a.0.cmp(&b.0));
                     entry_vec
                 };
-                sorted_entries
-                    .into_iter()
-                    .map(|(name, inode)| {
-                        let stat = inode.stat.read().unwrap();
-                        (
-                            format!("/{}", inode.name.read().unwrap().as_ref()),
-                            stat.st_filetype,
-                            stat.st_ino,
-                        )
-                    })
-                    .collect()
+                std::sync::Arc::new(
+                    sorted_entries
+                        .into_iter()
+                        .map(|(name, inode)| {
+                            let stat = inode.stat.read().unwrap();
+                            (
+                                format!("/{}", inode.name.read().unwrap().as_ref()),
+                                stat.st_filetype,
+                                stat.st_ino,
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                )
             }
             Kind::File { .. }
             | Kind::Symlink { .. }
