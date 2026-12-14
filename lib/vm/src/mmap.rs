@@ -62,6 +62,40 @@ impl Mmap {
         )
     }
 
+    /// Create a new read-write-execute `Mmap` of at least `size` bytes,
+    /// mapped with `MAP_JIT`.
+    ///
+    /// Hardened-runtime processes holding only the `allow-jit` entitlement
+    /// may make memory executable this way and no other. On Apple Silicon a
+    /// thread must call `pthread_jit_write_protect_np(0)` before writing to
+    /// it and `pthread_jit_write_protect_np(1)` before executing from it.
+    #[cfg(target_os = "macos")]
+    pub fn with_at_least_jit(size: usize) -> Result<Self, String> {
+        let rounded_size = size.next_multiple_of(region::page::size());
+        if rounded_size == 0 {
+            return Ok(Self::new());
+        }
+        let ptr = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                rounded_size,
+                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
+                -1,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        Ok(Self {
+            ptr: ptr as usize,
+            total_size: rounded_size,
+            accessible_size: rounded_size,
+            sync_on_drop: false,
+        })
+    }
+
     /// Create a new `Mmap` pointing to `accessible_size` bytes of page-aligned accessible memory,
     /// within a reserved mapping of `mapping_size` bytes. `accessible_size` and `mapping_size`
     /// must be native page-size multiples.

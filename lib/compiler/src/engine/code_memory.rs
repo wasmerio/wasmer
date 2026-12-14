@@ -100,7 +100,8 @@ impl CodeMemory {
 
         // 2. Allocate the pages. Mark them all read-write.
 
-        self.mmap = Mmap::with_at_least(total_len, false)?;
+        self.mmap = Self::map_code(total_len)?;
+        let _write_guard = JitWriteGuard::new();
 
         // 3. Determine where the pointers to each function, executable section
         // or data section are. Copy the functions. Collect the addresses of each and return them.
@@ -157,11 +158,37 @@ impl CodeMemory {
         ))
     }
 
+    #[cfg(not(target_os = "macos"))]
+    fn map_code(len: usize) -> Result<Mmap, String> {
+        Mmap::with_at_least(len, false)
+    }
+
+    /// `MAP_JIT` is the only executable mapping a hardened-runtime app with
+    /// the `allow-jit` entitlement may create. Where it is refused, an RX
+    /// `mprotect` would get the process killed on first execution instead.
+    #[cfg(target_os = "macos")]
+    fn map_code(len: usize) -> Result<Mmap, String> {
+        Mmap::with_at_least_jit(len).map_err(|e| {
+            format!(
+                "MAP_JIT mmap failed ({e}); hardened-runtime apps need the \
+                 com.apple.security.cs.allow-jit entitlement"
+            )
+        })
+    }
+
     /// Apply the page permissions.
     pub fn publish(&mut self) {
         if self.mmap.is_empty() || self.start_of_nonexecutable_pages == 0 {
             return;
         }
+        #[cfg(target_os = "macos")]
+        self.publish_map_jit();
+        #[cfg(not(target_os = "macos"))]
+        self.publish_rx();
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn publish_rx(&mut self) {
         assert!(self.mmap.len() >= self.start_of_nonexecutable_pages);
         unsafe {
             region::protect(
@@ -171,6 +198,16 @@ impl CodeMemory {
             )
         }
         .expect("unable to make memory readonly and executable");
+    }
+
+    /// `MAP_JIT` memory is already RWX and only writable inside a
+    /// `JitWriteGuard`, so no `mprotect` is needed. XNU refuses `mprotect`
+    /// on `MAP_JIT` pages anyway, which is why data sections stay in the
+    /// JIT mapping: nothing writes them after linking.
+    #[cfg(target_os = "macos")]
+    fn publish_map_jit(&mut self) {
+        let ptr = self.mmap.as_mut_ptr();
+        unsafe { sys_icache_invalidate(ptr.cast(), self.start_of_nonexecutable_pages) };
     }
 
     /// Calculates the allocation size of the given compiled function.
@@ -233,6 +270,44 @@ impl CodeMemory {
     /// Register the frame info, so it's free when the memory gets freed
     pub fn register_frame_info(&mut self, frame_info: GlobalFrameInfoRegistration) {
         self.frame_info_registration = Some(frame_info);
+    }
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn sys_icache_invalidate(start: *mut std::ffi::c_void, len: usize);
+}
+
+/// Makes `MAP_JIT` memory writable, and not executable, on the current
+/// thread until dropped. Apple Silicon toggles this per thread, so
+/// everything written inside one guard must be written by its thread.
+/// A no-op on other platforms and where the toggle is unsupported.
+pub(crate) struct JitWriteGuard {
+    #[cfg(target_os = "macos")]
+    active: bool,
+}
+
+impl JitWriteGuard {
+    pub(crate) fn new() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            let active = unsafe { libc::pthread_jit_write_protect_supported_np() } != 0;
+            if active {
+                unsafe { libc::pthread_jit_write_protect_np(0) };
+            }
+            Self { active }
+        }
+        #[cfg(not(target_os = "macos"))]
+        Self {}
+    }
+}
+
+impl Drop for JitWriteGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        if self.active {
+            unsafe { libc::pthread_jit_write_protect_np(1) };
+        }
     }
 }
 

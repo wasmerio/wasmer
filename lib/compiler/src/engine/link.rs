@@ -1,5 +1,6 @@
 //! Linking for compiled code.
 
+use super::code_memory::JitWriteGuard;
 use crate::{
     FunctionExtent, get_libcall_trampoline,
     types::{
@@ -520,6 +521,7 @@ pub fn link_module<'a>(
     trampoline_len: usize,
     get_got_address: &'a dyn Fn(RelocationTarget) -> Option<usize>,
 ) {
+    let _write_guard = JitWriteGuard::new();
     let mut riscv_pcrel_hi20s: HashMap<usize, u32> = HashMap::new();
 
     for (i, section_relocs) in section_relocations {
