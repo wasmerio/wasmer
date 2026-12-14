@@ -349,10 +349,11 @@ pub struct File {
     inner: tfs::File,
     inner_std: fs::File,
     pub host_path: PathBuf,
-    /// A regular file reads, writes and seeks on the calling thread. Every other kind of file
-    /// (a FIFO, a character device, a socket) goes through `inner`, so a read that waits does not
-    /// block the thread that polls it.
-    regular: bool,
+    /// Whether this is a regular file. It is asked at the first read, write or seek, so that a
+    /// file which is only opened and closed does not pay for it. A regular file reads, writes and
+    /// seeks on the calling thread. Every other kind of file (a FIFO, a character device, a
+    /// socket) goes through `inner`, so a read that waits does not block the thread that polls it.
+    regular: Option<bool>,
     /// The result of the last `start_seek` of a regular file, handed out by `poll_complete`.
     seek_result: Option<io::Result<u64>>,
 }
@@ -385,16 +386,23 @@ impl File {
             _flags |= Self::APPEND;
         }
 
-        let regular = file.metadata().map(|m| m.is_file()).unwrap_or(false);
         let async_file = tfs::File::from_std(file.try_clone().unwrap());
         Self {
             handle,
             inner_std: file,
             inner: async_file,
             host_path,
-            regular,
+            regular: None,
             seek_result: None,
         }
+    }
+
+    /// Whether the file is a regular file. The answer is asked of the system once.
+    fn is_regular(&mut self) -> bool {
+        let file = &self.inner_std;
+        *self
+            .regular
+            .get_or_insert_with(|| file.metadata().map(|m| m.is_file()).unwrap_or(false))
     }
 
     fn metadata(&self) -> std::fs::Metadata {
@@ -492,7 +500,7 @@ impl AsyncRead for File {
         cx: &mut Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.regular {
+        if self.is_regular() {
             let dst = buf.initialize_unfilled();
             let read = retry_interrupted(|| (&self.inner_std).read(&mut *dst));
             return Poll::Ready(read.map(|n| buf.advance(n)));
@@ -509,7 +517,7 @@ impl AsyncWrite for File {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.regular {
+        if self.is_regular() {
             return Poll::Ready(retry_interrupted(|| (&self.inner_std).write(buf)));
         }
         let _guard = Handle::try_current().map_err(|_| self.handle.enter());
@@ -518,7 +526,7 @@ impl AsyncWrite for File {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.regular {
+        if self.regular == Some(true) {
             // Nothing is buffered in this process: every write has reached the file.
             return Poll::Ready(Ok(()));
         }
@@ -528,7 +536,7 @@ impl AsyncWrite for File {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.regular {
+        if self.regular == Some(true) {
             return Poll::Ready(Ok(()));
         }
         let _guard = Handle::try_current().map_err(|_| self.handle.enter());
@@ -541,7 +549,7 @@ impl AsyncWrite for File {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        if self.regular {
+        if self.is_regular() {
             return Poll::Ready(retry_interrupted(|| (&self.inner_std).write_vectored(bufs)));
         }
         let _guard = Handle::try_current().map_err(|_| self.handle.enter());
@@ -556,7 +564,7 @@ impl AsyncWrite for File {
 
 impl AsyncSeek for File {
     fn start_seek(mut self: Pin<&mut Self>, position: io::SeekFrom) -> io::Result<()> {
-        if self.regular {
+        if self.is_regular() {
             let result = (&self.inner_std).seek(position);
             self.seek_result = Some(result);
             return Ok(());
@@ -567,12 +575,11 @@ impl AsyncSeek for File {
     }
 
     fn poll_complete(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
-        if self.regular {
-            let result = match self.seek_result.take() {
-                Some(result) => result,
-                None => (&self.inner_std).stream_position(),
-            };
+        if let Some(result) = self.seek_result.take() {
             return Poll::Ready(result);
+        }
+        if self.regular == Some(true) {
+            return Poll::Ready((&self.inner_std).stream_position());
         }
         let _guard = Handle::try_current().map_err(|_| self.handle.enter());
         let inner = Pin::new(&mut self.inner);
