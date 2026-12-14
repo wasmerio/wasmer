@@ -6,7 +6,7 @@ use bytes::{Buf, Bytes};
 use futures::future::BoxFuture;
 use std::convert::TryInto;
 use std::fs;
-use std::io::{self, Seek};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -349,6 +349,12 @@ pub struct File {
     inner: tfs::File,
     inner_std: fs::File,
     pub host_path: PathBuf,
+    /// A regular file reads, writes and seeks on the calling thread. Every other kind of file
+    /// (a FIFO, a character device, a socket) goes through `inner`, so a read that waits does not
+    /// block the thread that polls it.
+    regular: bool,
+    /// The result of the last `start_seek` of a regular file, handed out by `poll_complete`.
+    seek_result: Option<io::Result<u64>>,
 }
 
 impl File {
@@ -379,12 +385,15 @@ impl File {
             _flags |= Self::APPEND;
         }
 
+        let regular = file.metadata().map(|m| m.is_file()).unwrap_or(false);
         let async_file = tfs::File::from_std(file.try_clone().unwrap());
         Self {
             handle,
             inner_std: file,
             inner: async_file,
             host_path,
+            regular,
+            seek_result: None,
         }
     }
 
@@ -467,12 +476,27 @@ impl VirtualFile for File {
     }
 }
 
+/// Runs `op` again while it is interrupted by a signal.
+fn retry_interrupted<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match op() {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            other => return other,
+        }
+    }
+}
+
 impl AsyncRead for File {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if self.regular {
+            let dst = buf.initialize_unfilled();
+            let read = retry_interrupted(|| (&self.inner_std).read(&mut *dst));
+            return Poll::Ready(read.map(|n| buf.advance(n)));
+        }
         let _guard = Handle::try_current().map_err(|_| self.handle.enter());
         let inner = Pin::new(&mut self.inner);
         inner.poll_read(cx, buf)
@@ -485,18 +509,28 @@ impl AsyncWrite for File {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if self.regular {
+            return Poll::Ready(retry_interrupted(|| (&self.inner_std).write(buf)));
+        }
         let _guard = Handle::try_current().map_err(|_| self.handle.enter());
         let inner = Pin::new(&mut self.inner);
         inner.poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.regular {
+            // Nothing is buffered in this process: every write has reached the file.
+            return Poll::Ready(Ok(()));
+        }
         let _guard = Handle::try_current().map_err(|_| self.handle.enter());
         let inner = Pin::new(&mut self.inner);
         inner.poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.regular {
+            return Poll::Ready(Ok(()));
+        }
         let _guard = Handle::try_current().map_err(|_| self.handle.enter());
         let inner = Pin::new(&mut self.inner);
         inner.poll_shutdown(cx)
@@ -507,6 +541,9 @@ impl AsyncWrite for File {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
+        if self.regular {
+            return Poll::Ready(retry_interrupted(|| (&self.inner_std).write_vectored(bufs)));
+        }
         let _guard = Handle::try_current().map_err(|_| self.handle.enter());
         let inner = Pin::new(&mut self.inner);
         inner.poll_write_vectored(cx, bufs)
@@ -519,12 +556,24 @@ impl AsyncWrite for File {
 
 impl AsyncSeek for File {
     fn start_seek(mut self: Pin<&mut Self>, position: io::SeekFrom) -> io::Result<()> {
+        if self.regular {
+            let result = (&self.inner_std).seek(position);
+            self.seek_result = Some(result);
+            return Ok(());
+        }
         let _guard = Handle::try_current().map_err(|_| self.handle.enter());
         let inner = Pin::new(&mut self.inner);
         inner.start_seek(position)
     }
 
     fn poll_complete(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
+        if self.regular {
+            let result = match self.seek_result.take() {
+                Some(result) => result,
+                None => (&self.inner_std).stream_position(),
+            };
+            return Poll::Ready(result);
+        }
         let _guard = Handle::try_current().map_err(|_| self.handle.enter());
         let inner = Pin::new(&mut self.inner);
         inner.poll_complete(cx)
@@ -1394,5 +1443,133 @@ mod tests {
         if let Some(s) = readdir.next() {
             panic!("next: {s:?}");
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn regular_file_reads_writes_and_seeks_on_the_calling_thread() {
+        use std::io::SeekFrom;
+        use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+
+        let temp = TempDir::new().unwrap();
+        let fs = FileSystem::new(Handle::current(), temp.path()).expect("get filesystem");
+        let mut file = fs
+            .new_open_options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(Path::new("/data.bin"))
+            .unwrap();
+
+        file.write_all(b"hello world").await.unwrap();
+        file.flush().await.unwrap();
+        assert_eq!(
+            std::fs::read(temp.path().join("data.bin")).unwrap(),
+            b"hello world"
+        );
+
+        assert_eq!(file.seek(SeekFrom::Start(6)).await.unwrap(), 6);
+        let mut word = [0u8; 5];
+        file.read_exact(&mut word).await.unwrap();
+        assert_eq!(&word, b"world");
+
+        assert_eq!(file.seek(SeekFrom::End(0)).await.unwrap(), 11);
+        assert_eq!(file.seek(SeekFrom::Current(0)).await.unwrap(), 11);
+        let parts = [
+            std::io::IoSlice::new(b", "),
+            std::io::IoSlice::new(b"again"),
+        ];
+        let written = file.write_vectored(&parts).await.unwrap();
+        file.flush().await.unwrap();
+        assert_eq!(written, 7);
+
+        file.seek(SeekFrom::Start(0)).await.unwrap();
+        let mut all = Vec::new();
+        file.read_to_end(&mut all).await.unwrap();
+        assert_eq!(all, b"hello world, again");
+        assert_eq!(
+            std::fs::read(temp.path().join("data.bin")).unwrap(),
+            b"hello world, again",
+            "the file on disk is what was written, nothing is held back"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn regular_file_large_write_and_read() {
+        use std::io::SeekFrom;
+        use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+
+        let temp = TempDir::new().unwrap();
+        let fs = FileSystem::new(Handle::current(), temp.path()).expect("get filesystem");
+        let mut file = fs
+            .new_open_options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(Path::new("/big.bin"))
+            .unwrap();
+        let data: Vec<u8> = (0..3 * 1024 * 1024 + 17).map(|i| (i % 251) as u8).collect();
+        file.write_all(&data).await.unwrap();
+        file.flush().await.unwrap();
+        file.seek(SeekFrom::Start(0)).await.unwrap();
+        let mut back = vec![0u8; data.len()];
+        file.read_exact(&mut back).await.unwrap();
+        assert!(back == data, "3 MiB read back is not what was written");
+        assert_eq!(
+            file.read(&mut [0u8; 8]).await.unwrap(),
+            0,
+            "end of the file reads zero bytes"
+        );
+    }
+
+    /// A read that waits (a FIFO with a late writer) must not block the thread that polls it:
+    /// on a runtime of one thread another task keeps running while the read waits.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn slow_read_of_a_fifo_does_not_block_the_executor() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncReadExt;
+
+        let temp = TempDir::new().unwrap();
+        let fifo = temp.path().join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if !matches!(made, Ok(status) if status.success()) {
+            eprintln!("mkfifo is not available: the test is skipped");
+            return;
+        }
+        let fs = FileSystem::new(Handle::current(), temp.path()).expect("get filesystem");
+        // Read and write: opening a FIFO that way does not wait for the other end.
+        let mut file = fs
+            .new_open_options()
+            .read(true)
+            .write(true)
+            .open(Path::new("/pipe"))
+            .unwrap();
+
+        let ticks = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = ticks.clone();
+        let ticker = tokio::spawn(async move {
+            loop {
+                counter.fetch_add(1, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+            }
+        });
+        let writer = std::thread::spawn({
+            let fifo = fifo.clone();
+            move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                std::fs::write(&fifo, b"late").unwrap();
+            }
+        });
+
+        let mut buf = [0u8; 4];
+        file.read_exact(&mut buf).await.unwrap();
+        writer.join().unwrap();
+        ticker.abort();
+        assert_eq!(&buf, b"late");
+        assert!(
+            ticks.load(Ordering::Relaxed) > 100,
+            "the executor did not run another task while the read waited: {} ticks",
+            ticks.load(Ordering::Relaxed)
+        );
     }
 }
