@@ -27,6 +27,7 @@ fn apply_relocation(
     libcall_trampolines_sec_idx: SectionIndex,
     libcall_trampoline_len: usize,
     riscv_pcrel_hi20s: &mut HashMap<usize, u32>,
+    deferred_pcrel_lo12s: &mut Vec<(usize, usize)>,
     get_got_address: &dyn Fn(RelocationTarget) -> Option<usize>,
 ) {
     let reloc_target = r.reloc_target();
@@ -163,12 +164,16 @@ fn apply_relocation(
         },
         RelocationKind::RiscvPCRelLo12I => unsafe {
             let (reloc_address, reloc_abs) = r.for_address(body, target_func_address as u64);
-            let reloc_delta = ((riscv_pcrel_hi20s.get(&(reloc_abs as usize)).expect(
-                "R_RISCV_PCREL_LO12_I relocation target must be a symbol with R_RISCV_PCREL_HI20",
-            ) & 0xfff)
-                << 20)
-                | read_unaligned(reloc_address as *mut u32);
-            write_unaligned(reloc_address as *mut u32, reloc_delta);
+            // The paired HI20 may sit anywhere, including later in this same body, so it is
+            // not necessarily recorded yet. Defer those until every HI20 has been seen.
+            match riscv_pcrel_hi20s.get(&(reloc_abs as usize)) {
+                Some(hi20) => {
+                    let reloc_delta =
+                        ((hi20 & 0xfff) << 20) | read_unaligned(reloc_address as *mut u32);
+                    write_unaligned(reloc_address as *mut u32, reloc_delta);
+                }
+                None => deferred_pcrel_lo12s.push((reloc_address, reloc_abs as usize)),
+            }
         },
         RelocationKind::RiscvCall => unsafe {
             let (reloc_address, reloc_delta) = r.for_address(body, target_func_address as u64);
@@ -521,6 +526,7 @@ pub fn link_module<'a>(
     get_got_address: &'a dyn Fn(RelocationTarget) -> Option<usize>,
 ) {
     let mut riscv_pcrel_hi20s: HashMap<usize, u32> = HashMap::new();
+    let mut deferred_pcrel_lo12s: Vec<(usize, usize)> = Vec::new();
 
     for (i, section_relocs) in section_relocations {
         let body = *allocated_sections[i] as usize;
@@ -534,6 +540,7 @@ pub fn link_module<'a>(
                 libcall_trampolines,
                 trampoline_len,
                 &mut riscv_pcrel_hi20s,
+                &mut deferred_pcrel_lo12s,
                 get_got_address,
             );
         }
@@ -550,8 +557,21 @@ pub fn link_module<'a>(
                 libcall_trampolines,
                 trampoline_len,
                 &mut riscv_pcrel_hi20s,
+                &mut deferred_pcrel_lo12s,
                 get_got_address,
             );
+        }
+    }
+
+    // Applied last because a RISC-V PCREL_LO12_I names the address of its paired PCREL_HI20,
+    // which the relocation list is free to place after it.
+    for (reloc_address, reloc_abs) in deferred_pcrel_lo12s {
+        let hi20 = riscv_pcrel_hi20s.get(&reloc_abs).expect(
+            "R_RISCV_PCREL_LO12_I relocation target must be a symbol with R_RISCV_PCREL_HI20",
+        );
+        unsafe {
+            let reloc_delta = ((hi20 & 0xfff) << 20) | read_unaligned(reloc_address as *mut u32);
+            write_unaligned(reloc_address as *mut u32, reloc_delta);
         }
     }
 }
