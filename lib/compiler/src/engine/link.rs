@@ -566,9 +566,14 @@ pub fn link_module<'a>(
     // Applied last because a RISC-V PCREL_LO12_I names the address of its paired PCREL_HI20,
     // which the relocation list is free to place after it.
     for (reloc_address, reloc_abs) in deferred_pcrel_lo12s {
-        let hi20 = riscv_pcrel_hi20s.get(&reloc_abs).expect(
-            "R_RISCV_PCREL_LO12_I relocation target must be a symbol with R_RISCV_PCREL_HI20",
-        );
+        // Both addresses are in the message because the loop has lost the relocation and the
+        // body it came from, which is all a reader would otherwise have to locate the fault.
+        let hi20 = riscv_pcrel_hi20s.get(&reloc_abs).unwrap_or_else(|| {
+            panic!(
+                "R_RISCV_PCREL_LO12_I relocation target must be a symbol with \
+                 R_RISCV_PCREL_HI20: the one at {reloc_address:#x} names {reloc_abs:#x}"
+            )
+        });
         unsafe {
             let reloc_delta = ((hi20 & 0xfff) << 20) | read_unaligned(reloc_address as *mut u32);
             write_unaligned(reloc_address as *mut u32, reloc_delta);
