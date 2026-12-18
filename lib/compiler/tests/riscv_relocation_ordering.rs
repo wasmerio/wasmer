@@ -100,14 +100,10 @@ fn lo12_links_the_same_whichever_order_the_pair_arrives_in() {
     let hi20_first = link_section(&[hi20(section), lo12(section, 0)]);
     let lo12_first = link_section(&[lo12(section, 0), hi20(section)]);
 
-    assert_eq!(
-        hi20_first, lo12_first,
-        "the pair linked differently depending on relocation list order"
-    );
-    assert_ne!(
-        hi20_first[1], 0,
-        "the LO12 wrote nothing, so the test proves nothing"
-    );
+    // HI20_ADDEND splits across the pair, 0x12 into the `auipc` and 0x345 into the instruction
+    // the LO12 patches. Spelled out so a consistently wrong immediate fails too.
+    assert_eq!(hi20_first, [0x0001_2000, 0x3450_0000]);
+    assert_eq!(lo12_first, [0x0001_2000, 0x3450_0000]);
 }
 
 #[test]

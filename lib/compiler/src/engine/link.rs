@@ -162,19 +162,12 @@ fn apply_relocation(
                 | read_unaligned(reloc_address as *mut u32);
             write_unaligned(reloc_address as *mut u32, reloc_delta);
         },
-        RelocationKind::RiscvPCRelLo12I => unsafe {
+        RelocationKind::RiscvPCRelLo12I => {
+            // The paired HI20 may sit anywhere, including later in this same body, so none of
+            // these can be applied until every HI20 has been seen.
             let (reloc_address, reloc_abs) = r.for_address(body, target_func_address as u64);
-            // The paired HI20 may sit anywhere, including later in this same body, so it is
-            // not necessarily recorded yet. Defer those until every HI20 has been seen.
-            match riscv_pcrel_hi20s.get(&(reloc_abs as usize)) {
-                Some(hi20) => {
-                    let reloc_delta =
-                        ((hi20 & 0xfff) << 20) | read_unaligned(reloc_address as *mut u32);
-                    write_unaligned(reloc_address as *mut u32, reloc_delta);
-                }
-                None => deferred_pcrel_lo12s.push((reloc_address, reloc_abs as usize)),
-            }
-        },
+            deferred_pcrel_lo12s.push((reloc_address, reloc_abs as usize));
+        }
         RelocationKind::RiscvCall => unsafe {
             let (reloc_address, reloc_delta) = r.for_address(body, target_func_address as u64);
             let reloc_delta = ((reloc_delta & 0xfff) << 52)
