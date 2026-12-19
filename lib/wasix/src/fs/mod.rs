@@ -1992,8 +1992,13 @@ impl WasiFs {
     }
 
     pub fn prestat_fd(&self, fd: WasiFd) -> Result<Prestat, Errno> {
+        // stdin, stdout and stderr carry `is_preopened` so that they are never
+        // closed like a normal fd, but they are not preopened directories:
+        // WASI preview1 wants `EBADF` for them, as for any other fd.
+        if fd != VIRTUAL_ROOT_FD && self.get_fd(fd)?.is_stdio {
+            return Err(Errno::Badf);
+        }
         let inode = self.get_fd_inode(fd)?;
-        //trace!("in prestat_fd {:?}", self.get_fd(fd)?);
 
         if inode.is_preopened {
             Ok(self.prestat_fd_inner(inode.deref()))

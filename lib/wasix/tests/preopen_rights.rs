@@ -710,3 +710,24 @@ fn permitted_operations_succeed() {
     assert_eq!(guest.path_filestat_get(output, "hard"), Errno::Success);
     assert!(!guest.host("output/new.txt").exists());
 }
+
+/// stdin, stdout and stderr are not preopened directories: WASI preview1
+/// answers `fd_prestat_get` on them with `EBADF`, like on any fd that is
+/// not a preopen. A guest that lists its preopens from fd 0 (Zig keeps the
+/// names by fd number) must not see three nameless directories.
+#[test]
+fn fd_prestat_get_on_stdio_is_badf() {
+    let mut guest = Guest::new();
+    for fd in 0..3 {
+        assert_eq!(
+            guest.call("fd_prestat_get", &[Value::I32(fd), Value::I32(OUT as i32)]),
+            Errno::Badf,
+            "fd_prestat_get({fd})"
+        );
+    }
+    let input = guest.preopen("input");
+    assert_eq!(
+        guest.call("fd_prestat_get", &[Value::I32(input), Value::I32(OUT as i32)]),
+        Errno::Success
+    );
+}
