@@ -391,10 +391,12 @@ impl VMOwnedMemory {
 
     /// Converts this owned memory into shared memory
     pub fn to_shared(self) -> VMSharedMemory {
+        let definition = SharedDefinition(self.mmap.vm_memory_definition.as_ptr());
         VMSharedMemory {
             mmap: Arc::new(RwLock::new(self.mmap)),
             config: self.config,
             conditions: ThreadConditions::new(),
+            definition,
         }
     }
 
@@ -476,7 +478,19 @@ pub struct VMSharedMemory {
     config: VMMemoryConfig,
     // waiters list for this memory
     conditions: ThreadConditions,
+    // The memory definition used by generated code. It lives in the allocation
+    // owned by `mmap` and never moves, so it can be read without the lock.
+    definition: SharedDefinition,
 }
+
+/// A stable pointer to the [`VMMemoryDefinition`] of a [`VMSharedMemory`].
+#[derive(Debug, Clone, Copy)]
+struct SharedDefinition(NonNull<VMMemoryDefinition>);
+
+// SAFETY: the pointer is immutable and points into the allocation owned by
+// `VMSharedMemory`, which is `Send + Sync`.
+unsafe impl Send for SharedDefinition {}
+unsafe impl Sync for SharedDefinition {}
 
 impl VMSharedMemory {
     /// Create a new linear memory instance with specified minimum and maximum number of wasm pages.
@@ -550,10 +564,13 @@ impl VMSharedMemory {
     /// Copies this memory to a new memory
     pub fn copy(&self) -> Result<Self, MemoryError> {
         let guard = self.mmap.read().unwrap();
+        let mmap = guard.copy()?;
+        let definition = SharedDefinition(mmap.vm_memory_definition.as_ptr());
         Ok(Self {
-            mmap: Arc::new(RwLock::new(guard.copy()?)),
+            mmap: Arc::new(RwLock::new(mmap)),
             config: self.config.clone(),
             conditions: ThreadConditions::new(),
+            definition,
         })
     }
 }
@@ -570,8 +587,15 @@ impl LinearMemory for VMSharedMemory {
 
     /// Returns the size of the memory in pages
     fn size(&self) -> Pages {
-        let guard = self.mmap.read().unwrap();
-        guard.size()
+        // `current_length` is updated under the write lock when the memory
+        // grows, but the definition itself never moves. Read it without taking
+        // the lock, and without letting the compiler cache the value.
+        let current_length = unsafe {
+            std::ptr::read_volatile(std::ptr::addr_of!(
+                (*self.definition.0.as_ptr()).current_length
+            ))
+        };
+        Bytes::from(current_length).try_into().unwrap()
     }
 
     /// Returns the memory style for this memory.
@@ -604,8 +628,7 @@ impl LinearMemory for VMSharedMemory {
 
     /// Return a `VMMemoryDefinition` for exposing the memory to compiled wasm code.
     fn vmmemory(&self) -> NonNull<VMMemoryDefinition> {
-        let guard = self.mmap.read().unwrap();
-        guard.vm_memory_definition.as_ptr()
+        self.definition.0
     }
 
     /// Shared memory can always be cloned
@@ -925,5 +948,44 @@ where
     /// Will be [`None`] if the memory does not support atomics.
     fn thread_conditions(&self) -> Option<&ThreadConditions> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_memory_size_and_definition_follow_growth() {
+        let ty = MemoryType::new(1, Some(4), true);
+        let style = MemoryStyle::Dynamic {
+            offset_guard_size: 0,
+        };
+        let mut memory = VMSharedMemory::new(&ty, &style).unwrap();
+
+        assert_eq!(memory.size(), Pages(1));
+        assert_eq!(
+            unsafe { memory.vmmemory().as_ref().current_length },
+            WASM_PAGE_SIZE
+        );
+
+        memory.grow(Pages(1)).unwrap();
+        assert_eq!(memory.size(), Pages(2));
+        assert_eq!(
+            unsafe { memory.vmmemory().as_ref().current_length },
+            2 * WASM_PAGE_SIZE
+        );
+
+        let mut copy = memory.copy().unwrap();
+        assert_ne!(copy.vmmemory(), memory.vmmemory());
+
+        copy.grow(Pages(1)).unwrap();
+        assert_eq!(copy.size(), Pages(3));
+        assert_eq!(memory.size(), Pages(2));
+
+        memory.reset().unwrap();
+        assert_eq!(memory.size(), Pages(0));
+        assert_eq!(unsafe { memory.vmmemory().as_ref().current_length }, 0);
+        assert_eq!(copy.size(), Pages(3));
     }
 }
