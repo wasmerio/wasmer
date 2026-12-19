@@ -487,6 +487,73 @@ impl VirtualTcpListener for LoopbackTcpListener {
     }
 }
 
+/// A listening TCP socket that releases its entry in
+/// [`LoopbackNetworkingState::tcp_listeners`] when it is dropped.
+///
+/// The state keeps a clone of the listener so that `loopback_connect_to` can
+/// find it, which is why the entry cannot be removed from `Drop` of
+/// [`LoopbackTcpListener`] itself.
+#[derive(Debug)]
+struct LoopbackListeningSocket {
+    inner: LoopbackTcpListener,
+    networking: LoopbackNetworking,
+    key: SocketAddr,
+}
+
+impl Drop for LoopbackListeningSocket {
+    fn drop(&mut self) {
+        let mut state = self.networking.state.lock().unwrap();
+        let ours = state
+            .tcp_listeners
+            .get(&self.key)
+            .is_some_and(|listener| Arc::ptr_eq(&listener.state, &self.inner.state));
+        if ours {
+            state.tcp_listeners.remove(&self.key);
+        }
+    }
+}
+
+impl VirtualIoSource for LoopbackListeningSocket {
+    fn remove_handler(&mut self) {
+        self.inner.remove_handler();
+    }
+
+    fn poll_read_ready(&mut self, cx: &mut Context<'_>) -> Poll<crate::Result<usize>> {
+        self.inner.poll_read_ready(cx)
+    }
+
+    fn poll_write_ready(&mut self, cx: &mut Context<'_>) -> Poll<crate::Result<usize>> {
+        self.inner.poll_write_ready(cx)
+    }
+}
+
+impl VirtualTcpListener for LoopbackListeningSocket {
+    fn try_accept(
+        &mut self,
+    ) -> crate::Result<(Box<dyn crate::VirtualTcpSocket + Sync>, SocketAddr)> {
+        self.inner.try_accept()
+    }
+
+    fn set_handler(
+        &mut self,
+        handler: Box<dyn InterestHandler + Send + Sync>,
+    ) -> crate::Result<()> {
+        self.inner.set_handler(handler)
+    }
+
+    fn addr_local(&self) -> crate::Result<SocketAddr> {
+        self.inner.addr_local()
+    }
+
+    fn set_ttl(&mut self, ttl: u8) -> crate::Result<()> {
+        self.inner.set_ttl(ttl)
+    }
+
+    fn ttl(&self) -> crate::Result<u8> {
+        self.inner.ttl()
+    }
+}
+
 #[derive(Debug)]
 pub struct LoopbackTcpBoundSocket {
     networking: LoopbackNetworking,
@@ -525,7 +592,11 @@ impl VirtualTcpBoundSocket for LoopbackTcpBoundSocket {
             .tcp_listeners
             .insert(reservation_key, listener.clone());
         self.reservation_key = None;
-        Ok(Box::new(listener))
+        Ok(Box::new(LoopbackListeningSocket {
+            inner: listener,
+            networking: self.networking.clone(),
+            key: reservation_key,
+        }))
     }
 
     fn connect(&mut self, peer: SocketAddr) -> crate::Result<Box<dyn VirtualTcpSocket + Sync>> {

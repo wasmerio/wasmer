@@ -954,3 +954,26 @@ async fn test_loopback_connected_socket_holds_local_port_reservation() {
         .await
         .unwrap();
 }
+
+#[traced_test]
+#[tokio::test]
+#[serial_test::serial]
+async fn test_loopback_closed_listener_releases_port() {
+    let networking = LoopbackNetworking::new();
+    let bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 40125));
+
+    let listener = networking
+        .listen_tcp(bind_addr, false, false, false)
+        .await
+        .unwrap();
+    assert_eq!(listener.addr_local().unwrap(), bind_addr);
+
+    // Once the guest closes the listening socket the address must be
+    // available again, as it is on a real host.
+    drop(listener);
+
+    networking
+        .listen_tcp(bind_addr, false, false, false)
+        .await
+        .expect("a closed loopback listener should release its port");
+}
