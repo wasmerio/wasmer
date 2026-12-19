@@ -215,7 +215,7 @@ pub fn path_rename_internal(
                     }
                 }
             }
-            Kind::Dir { path, .. } => {
+            Kind::Dir { path, parent, .. } => {
                 let cloned_path = path.clone();
                 let res = {
                     let state = state;
@@ -232,6 +232,10 @@ pub fn path_rename_internal(
                     }
                     return Ok(e);
                 }
+                // The moved directory now lives in the target directory. Its parent link is a
+                // weak one: left on the old parent, it dies when the old parent is removed, and
+                // every lookup that walks up from the moved directory then fails.
+                *parent = target_parent_inode.downgrade();
                 {
                     let source_dir_path = path.clone();
                     drop(guard);
