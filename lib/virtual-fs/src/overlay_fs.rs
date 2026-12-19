@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
 };
 
 use futures::future::BoxFuture;
@@ -1066,37 +1066,37 @@ where
         }
 
         fn set_len(&mut self, new_size: u64) -> crate::Result<()> {
+            if let CowState::Copied(file) = &mut self.state {
+                self.new_size = None;
+                return file.set_len(new_size);
+            }
+
+            // A resize is a write: the secondary content must be copied to the
+            // primary before the length is changed, otherwise the primary is
+            // left with a zero-filled file at the new size.
             self.new_size = Some(new_size);
             replace_with_or_abort(&mut self.state, |state| match state {
-                CowState::Copied(mut file) => {
-                    file.set_len(new_size).ok();
-                    CowState::Copied(file)
-                }
-                state => {
-                    if self.unlinked {
-                        return match state {
-                            CowState::ReadOnly(inner) => CowState::SeekingGet(inner),
-                            state => state,
-                        };
-                    }
-
-                    // in the scenario where the length is set but the file is not
-                    // polled then we need to make sure we create a file properly
-                    if let Some(parent) = self.path.parent() {
-                        ops::create_dir_all(&self.primary, parent).ok();
-                    }
-                    let dst = self
-                        .primary
-                        .new_open_options()
-                        .create(true)
-                        .write(true)
-                        .open(&self.path);
-                    if let Ok(mut file) = dst {
-                        file.set_len(new_size).ok();
-                    }
-                    state
-                }
+                CowState::ReadOnly(inner) => CowState::SeekingGet(inner),
+                state => state,
             });
+
+            // Drive the copy as far as it gets without waiting. A source that
+            // is not ready finishes the copy on the next poll, which applies
+            // `new_size` in `SeekingRestore`.
+            let mut cx = Context::from_waker(Waker::noop());
+            if let Poll::Ready(Err(err)) = self.poll_copy_progress(&mut cx) {
+                self.new_size = None;
+                return Err(err.into());
+            }
+
+            // The append path ends in `Copied` without passing through
+            // `SeekingRestore`, so apply the length here in that case.
+            if let CowState::Copied(file) = &mut self.state
+                && let Some(new_size) = self.new_size.take()
+            {
+                file.set_len(new_size)?;
+            }
+
             Ok(())
         }
 
@@ -1470,6 +1470,34 @@ mod tests {
         // Files on the primary should always shadow the secondary
         let content = ops::read_to_string(&fs, "/primary/read.txt").await.unwrap();
         assert_ne!(content, "This is shadowed");
+    }
+
+    #[tokio::test]
+    async fn set_len_of_a_secondary_file_keeps_its_content() {
+        let primary = MemFS::default();
+        let secondary = MemFS::default();
+        ops::create_dir_all(&secondary, "/s").unwrap();
+        ops::write(&secondary, "/s/a.txt", b"hello world")
+            .await
+            .unwrap();
+        let fs = OverlayFileSystem::new(primary, [secondary]);
+
+        fs.new_open_options()
+            .read(true)
+            .write(true)
+            .open(Path::new("/s/a.txt"))
+            .unwrap()
+            .set_len(5)
+            .unwrap();
+
+        let mut f = fs
+            .new_open_options()
+            .read(true)
+            .open(Path::new("/s/a.txt"))
+            .unwrap();
+        let mut v = Vec::new();
+        f.read_to_end(&mut v).await.unwrap();
+        assert_eq!(v, b"hello");
     }
 
     #[tokio::test]
