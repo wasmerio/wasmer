@@ -13,7 +13,7 @@ use std::{
 use corosensei::{Coroutine, CoroutineResult, Yielder};
 use dashmap::DashMap;
 
-use super::entities::function::Function as SysFunction;
+use super::{entities::function::Function as SysFunction, vm::CoroutineTrapContext};
 use crate::{
     AsStoreAsync, AsStoreMut, AsStoreRef, ForcedStoreInstallGuard, LocalRwLockWriteGuard,
     RuntimeError, Store, StoreAsync, StoreContext, StoreInner, StoreMut, StoreRef, Value,
@@ -49,6 +49,7 @@ pub(crate) struct AsyncCallFuture {
     id: AsyncCallFutureId,
 
     coroutine: Option<Coroutine<AsyncResume, AsyncYield, Result<Box<[Value]>, RuntimeError>>>,
+    trap_context: CoroutineTrapContext,
     pending_store_install: Option<Pin<Box<dyn Future<Output = ForcedStoreInstallGuard>>>>,
     pending_future: Option<HostFuture>,
     next_resume: Option<AsyncResume>,
@@ -132,6 +133,7 @@ impl AsyncCallFuture {
         Self {
             id: NEXT_ASYNC_CALL_FUTURE_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
             coroutine: Some(coroutine),
+            trap_context: CoroutineTrapContext::new(),
             pending_store_install: None,
             pending_future: None,
             next_resume: Some(AsyncResume::Start),
@@ -218,8 +220,9 @@ impl Future for AsyncCallFuture {
             };
 
             let resume_arg = self.next_resume.take().expect("no resume arg available");
-            let coroutine = self.coroutine.as_mut().unwrap();
-            match coroutine.resume(resume_arg) {
+            let this = &mut *self;
+            let coroutine = this.coroutine.as_mut().unwrap();
+            match this.trap_context.enter(|| coroutine.resume(resume_arg)) {
                 CoroutineResult::Yield(AsyncYield(fut)) => {
                     self.pending_future = Some(fut);
                 }
@@ -239,6 +242,12 @@ impl Future for AsyncCallFuture {
 impl Drop for AsyncCallFuture {
     fn drop(&mut self) {
         self.remove_from_wakers_list();
+
+        // Dropping a suspended coroutine unwinds its stack, which puts back
+        // the trap handler context from before the call.
+        if let Some(coroutine) = self.coroutine.take() {
+            self.trap_context.enter(|| drop(coroutine));
+        }
     }
 }
 

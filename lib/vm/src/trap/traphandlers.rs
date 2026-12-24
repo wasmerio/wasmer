@@ -1005,6 +1005,52 @@ impl TrapHandlerContext {
     }
 }
 
+/// The trap handler context of a Wasm call that runs on a coroutine.
+///
+/// `TrapHandlerContext::install` puts the previous context back when its call
+/// ends, which is enough as long as calls end in the reverse order of their
+/// start. A call on a coroutine can be suspended before it ends, and other
+/// calls start or end on the thread before it is resumed. So it keeps its
+/// context here while it is suspended.
+pub struct CoroutineTrapContext {
+    // Of the coroutine while it is suspended, of the thread while it runs.
+    other: *mut TrapHandlerContext,
+}
+
+impl CoroutineTrapContext {
+    /// The context of a coroutine that has not started.
+    pub const fn new() -> Self {
+        Self {
+            other: ptr::null_mut(),
+        }
+    }
+
+    /// Runs `f`, which starts, resumes or drops the coroutine, with the context
+    /// of the coroutine. The thread has its own back when `f` returns or
+    /// unwinds.
+    pub fn enter<R>(&mut self, f: impl FnOnce() -> R) -> R {
+        self.swap();
+        let _guard = scopeguard::guard(self, Self::swap);
+        f()
+    }
+
+    fn swap(&mut self) {
+        compiler_fence(Ordering::Release);
+        self.other = TRAP_HANDLER.with(|ptr| {
+            let current = ptr.load(Ordering::Relaxed);
+            ptr.store(self.other, Ordering::Relaxed);
+            current
+        });
+        compiler_fence(Ordering::Acquire);
+    }
+}
+
+impl Default for CoroutineTrapContext {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<T> TrapHandlerContextInner<T> {
     unsafe fn handle_trap(
         &self,
