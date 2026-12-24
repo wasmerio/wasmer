@@ -51,6 +51,22 @@ pub fn on_host_stack<F: FnOnce() -> T, T>(f: F) -> T {
     f()
 }
 
+/// Has no state, since there is no trap handler.
+#[derive(Default)]
+pub struct CoroutineTrapContext;
+
+impl CoroutineTrapContext {
+    /// The context of a coroutine that has not started.
+    pub const fn new() -> Self {
+        Self
+    }
+
+    /// Runs `f` in-place.
+    pub fn enter<R>(&mut self, f: impl FnOnce() -> R) -> R {
+        f()
+    }
+}
+
 /// Just run the `closure` and return its result wrapped in `Ok()`. Nothing is
 /// caught in `baremetal` mode.
 ///
