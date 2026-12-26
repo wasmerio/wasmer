@@ -91,9 +91,7 @@ pub fn path_symlink_internal(
             | Kind::EventNotifications { .. }
             | Kind::Epoll { .. } => return Err(Errno::Inval),
             Kind::File { .. } | Kind::Symlink { .. } | Kind::Buffer { .. } => {
-                unreachable!(
-                    "get_owned_parent_inode_at_path returned something other than a Dir or Root"
-                )
+                return Err(Errno::Notdir);
             }
         }
     };
