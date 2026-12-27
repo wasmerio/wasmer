@@ -1204,11 +1204,13 @@ impl WasiFs {
     ///   This special case is intentionally limited to an all-slashes pathname.
     /// - Parent traversal is semantic, not a string rewrite. The virtual root's
     ///   parent is itself, but a mounted directory whose guest name is `/` still
-    ///   has the virtual root as its parent. An absolute path that ends at
-    ///   `Kind::Root` (for example `/.` or `/..`) resolves to the mounted
-    ///   `entries["/"]` directory when present, matching literal `/`. Relative
-    ///   traversal that genuinely reaches `Kind::Root` is not remapped, so WASI
-    ///   guests can still see the virtual root with all preopens via `..`.
+    ///   has the virtual root as its parent. A path that ends at `Kind::Root`
+    ///   (for example `/.`, `/..`, or relative `..` from the `/` preopen, which
+    ///   is how wasi-libc guests reach it) resolves to the mounted
+    ///   `entries["/"]` directory when present, matching literal `/`. The
+    ///   container itself is an implementation detail and is never the result
+    ///   when a mounted `/` exists; without one it remains the result so guests
+    ///   can still discover sibling preopens via `..`.
     /// - `.` and `..` are semantic components: they require the current inode
     ///   to be a directory or virtual root, otherwise they fail with
     ///   `Errno::Notdir`.
@@ -1262,8 +1264,7 @@ impl WasiFs {
             return Err(Errno::Noent);
         }
 
-        let is_absolute = path_str.starts_with('/');
-        if is_absolute {
+        if path_str.starts_with('/') {
             cur_inode = self.get_fd_inode(VIRTUAL_ROOT_FD)?;
         }
 
@@ -1683,12 +1684,12 @@ impl WasiFs {
             owner = symlink_owner;
         }
 
-        // Absolute paths such as `/.` and `/..` end on the virtual-root
-        // container. Resolve that container to the mounted `/` directory,
-        // exactly as the all-slashes fast path does. Relative traversal is
-        // left alone so guests can still reach sibling preopens via `..`.
-        if is_absolute
-            && let Kind::Root { entries } = cur_inode.read().deref()
+        // Paths such as `/.`, `/..`, and relative `..` from the `/` preopen
+        // end on the virtual-root container. Resolve that container to the
+        // mounted `/` directory, exactly as the all-slashes fast path does,
+        // so listing it shows the root contents instead of the bogus preopen
+        // names `/.` and `//`.
+        if let Kind::Root { entries } = cur_inode.read().deref()
             && let Some(root_entry) = entries.get("/")
         {
             return Ok((root_entry.clone(), root_entry.clone()));
@@ -3612,7 +3613,7 @@ mod tests {
         let root_inode = wasi_fs
             .get_inode_at_path(&inodes, crate::VIRTUAL_ROOT_FD, "/", true)
             .unwrap();
-        for path in ["/.", "/..", "/./..", "/dir/.."] {
+        for path in ["/.", "/..", "/./..", "/dir/..", "..", "."] {
             let resolved = wasi_fs
                 .get_inode_at_path(&inodes, crate::VIRTUAL_ROOT_FD, path, true)
                 .unwrap();
@@ -3622,13 +3623,6 @@ mod tests {
                 "{path} should resolve to /"
             );
         }
-
-        // Relative traversal can still reach the virtual root, which is how
-        // guests discover sibling preopens.
-        let virtual_root = wasi_fs
-            .get_inode_at_path(&inodes, crate::VIRTUAL_ROOT_FD, "..", true)
-            .unwrap();
-        assert!(matches!(virtual_root.read().deref(), Kind::Root { .. }));
 
         let escaped_symlink_target = wasi_fs
             .resolve_symlink_target_path(
