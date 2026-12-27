@@ -1204,12 +1204,13 @@ impl WasiFs {
     ///   This special case is intentionally limited to an all-slashes pathname.
     /// - Parent traversal is semantic, not a string rewrite. The virtual root's
     ///   parent is itself, but a mounted directory whose guest name is `/` still
-    ///   has the virtual root as its parent. Therefore `/..` may resolve to
-    ///   `Kind::Root` after walking from the mounted `/` directory upward, and
-    ///   traversal that genuinely reaches `Kind::Root` must not be remapped
-    ///   back to `entries["/"]` at the end. That distinction lets WASI guests
-    ///   see the virtual root with all preopens via `..` without changing the
-    ///   behavior of opening literal `/`.
+    ///   has the virtual root as its parent. A path that ends at `Kind::Root`
+    ///   (for example `/.`, `/..`, or relative `..` from the `/` preopen, which
+    ///   is how wasi-libc guests reach it) resolves to the mounted
+    ///   `entries["/"]` directory when present, matching literal `/`. The
+    ///   container itself is an implementation detail and is never the result
+    ///   when a mounted `/` exists; without one it remains the result so guests
+    ///   can still discover sibling preopens via `..`.
     /// - `.` and `..` are semantic components: they require the current inode
     ///   to be a directory or virtual root, otherwise they fail with
     ///   `Errno::Notdir`.
@@ -1681,6 +1682,17 @@ impl WasiFs {
             // symlink target.
             cur_inode = symlink_inode;
             owner = symlink_owner;
+        }
+
+        // Paths such as `/.`, `/..`, and relative `..` from the `/` preopen
+        // end on the virtual-root container. Resolve that container to the
+        // mounted `/` directory, exactly as the all-slashes fast path does,
+        // so listing it shows the root contents instead of the bogus preopen
+        // names `/.` and `//`.
+        if let Kind::Root { entries } = cur_inode.read().deref()
+            && let Some(root_entry) = entries.get("/")
+        {
+            return Ok((root_entry.clone(), root_entry.clone()));
         }
 
         Ok((cur_inode, owner))
@@ -3598,10 +3610,19 @@ mod tests {
             Kind::Root { .. }
         ));
 
-        let root_parent = wasi_fs
-            .get_inode_at_path(&inodes, crate::VIRTUAL_ROOT_FD, "/..", true)
+        let root_inode = wasi_fs
+            .get_inode_at_path(&inodes, crate::VIRTUAL_ROOT_FD, "/", true)
             .unwrap();
-        assert!(matches!(root_parent.read().deref(), Kind::Root { .. }));
+        for path in ["/.", "/..", "/./..", "/dir/..", "..", "."] {
+            let resolved = wasi_fs
+                .get_inode_at_path(&inodes, crate::VIRTUAL_ROOT_FD, path, true)
+                .unwrap();
+            assert_eq!(
+                resolved.ino(),
+                root_inode.ino(),
+                "{path} should resolve to /"
+            );
+        }
 
         let escaped_symlink_target = wasi_fs
             .resolve_symlink_target_path(
