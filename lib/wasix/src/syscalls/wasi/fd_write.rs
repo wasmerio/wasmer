@@ -94,6 +94,10 @@ pub fn fd_pwrite<M: MemorySize>(
         let state = env.state.clone();
         wasi_try_ok!(state.fs.get_fd(fd))
     };
+    // Writing at an offset needs the right to seek, as well as to write.
+    if !fd_entry.is_stdio && !fd_entry.inner.rights.contains(Rights::FD_SEEK) {
+        return Ok(Errno::Access);
+    }
     let bytes_written = wasi_try_ok!(fd_write_internal::<M>(
         &mut ctx,
         fd,

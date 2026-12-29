@@ -38,7 +38,13 @@ const GUEST: &str = r#"
   (import "wasi_snapshot_preview1" "path_filestat_get" (func $path_filestat_get (param i32 i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "path_filestat_set_times" (func $path_filestat_set_times (param i32 i32 i32 i32 i64 i64 i32) (result i32)))
   (import "wasi_snapshot_preview1" "path_readlink" (func $path_readlink (param i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_fdstat_set_rights" (func $fd_fdstat_set_rights (param i32 i64 i64) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_pread" (func $fd_pread (param i32 i32 i32 i64 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_pwrite" (func $fd_pwrite (param i32 i32 i32 i64 i32) (result i32)))
   (memory (export "memory") 1)
+  (export "fd_fdstat_set_rights" (func $fd_fdstat_set_rights))
+  (export "fd_pread" (func $fd_pread))
+  (export "fd_pwrite" (func $fd_pwrite))
   (export "fd_prestat_get" (func $fd_prestat_get))
   (export "fd_prestat_dir_name" (func $fd_prestat_dir_name))
   (export "fd_read" (func $fd_read))
@@ -214,6 +220,34 @@ impl Guest {
                 Value::I32(fd),
                 Value::I32((OUT + 16) as i32),
                 Value::I32(1),
+                Value::I32(OUT as i32),
+            ],
+        )
+    }
+
+    fn fd_set_rights(&mut self, fd: i32, rights: Rights) -> Errno {
+        self.call(
+            "fd_fdstat_set_rights",
+            &[
+                Value::I32(fd),
+                Value::I64(rights.bits() as i64),
+                Value::I64(0i64),
+            ],
+        )
+    }
+
+    /// Calls `fd_pread` or `fd_pwrite` with one buffer, at offset 0.
+    fn positional_io(&mut self, name: &str, fd: i32) -> Errno {
+        let mut iovec = BUF.to_le_bytes().to_vec();
+        iovec.extend_from_slice(&4u32.to_le_bytes());
+        self.write(OUT + 16, &iovec);
+        self.call(
+            name,
+            &[
+                Value::I32(fd),
+                Value::I32((OUT + 16) as i32),
+                Value::I32(1),
+                Value::I64(0i64),
                 Value::I32(OUT as i32),
             ],
         )
@@ -648,6 +682,25 @@ fn path_open_create_through_preopen_without_create() {
 
 /// Every operation denied above works on the preopen that grants it, so the
 /// denials are not failing for unrelated reasons.
+#[test]
+fn positional_io_requires_the_seek_right() {
+    let mut guest = Guest::new();
+    let output = guest.preopen("output");
+    let rights = Rights::FD_READ | Rights::FD_WRITE;
+    assert_eq!(
+        guest.path_open(output, "mine.txt", Oflags::empty(), rights),
+        Errno::Success
+    );
+    let fd = guest.opened_fd();
+    assert_eq!(guest.positional_io("fd_pread", fd), Errno::Success);
+    assert_eq!(guest.positional_io("fd_pwrite", fd), Errno::Success);
+
+    assert_eq!(guest.fd_set_rights(fd, rights), Errno::Success);
+    assert_eq!(guest.positional_io("fd_pread", fd), Errno::Access);
+    assert_eq!(guest.positional_io("fd_pwrite", fd), Errno::Access);
+    assert_eq!(guest.fd_read(fd), Errno::Success);
+}
+
 #[test]
 fn permitted_operations_succeed() {
     let mut guest = Guest::new();

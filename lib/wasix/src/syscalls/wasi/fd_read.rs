@@ -90,6 +90,10 @@ pub fn fd_pread<M: MemorySize>(
         let state = env.state.clone();
         wasi_try_ok!(state.fs.get_fd(fd))
     };
+    // Reading at an offset needs the right to seek, as well as to read.
+    if !fd_entry.is_stdio && !fd_entry.inner.rights.contains(Rights::FD_SEEK) {
+        return Ok(Errno::Access);
+    }
     let res = fd_read_internal::<M>(
         &mut ctx,
         fd,
