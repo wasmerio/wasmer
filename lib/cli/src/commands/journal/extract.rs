@@ -33,7 +33,7 @@ impl CliCommand for CmdJournalExtract {
     type Output = ();
 
     fn run(self) -> Result<(), anyhow::Error> {
-        let journal = LogFileJournal::new(&self.journal_path)?;
+        let journal = LogFileJournal::new_readonly(&self.journal_path)?;
 
         match self.what {
             CmdExtractWhat::Memory(cmd) => {

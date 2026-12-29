@@ -83,7 +83,7 @@ impl CliCommand for CmdJournalFilter {
         std::fs::remove_file(&temp_path).ok();
 
         // Load the source journal and the target journal (in the temp location)
-        let source = LogFileJournal::new(self.source_path)?;
+        let source = LogFileJournal::new_readonly(self.source_path)?;
         let target = LogFileJournal::new(temp_path.clone())?;
 
         // Put a filter on the farget

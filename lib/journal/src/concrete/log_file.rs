@@ -146,6 +146,7 @@ impl LogFileJournal {
             .create(true)
             .truncate(false)
             .open(path)?;
+        truncate_partial_record(&file)?;
         Self::from_file(file)
     }
 
@@ -222,6 +223,60 @@ impl LogFileJournal {
         // Now recombine
         RecombinedJournal::new(tx, rx)
     }
+}
+
+/// Cuts off a record that was only partly written, for example because the
+/// process was killed. Readers stop there, so anything appended after it would
+/// never be read back.
+fn truncate_partial_record(file: &File) -> anyhow::Result<()> {
+    if file.metadata()?.len() < 8 {
+        return Ok(());
+    }
+    let data = OwnedBuffer::from_file(file)?;
+    // Leave other files alone, opening them fails on the magic number
+    if !data.starts_with(&JOURNAL_MAGIC_NUMBER_BYTES) {
+        return Ok(());
+    }
+
+    let len = data.len();
+    let end = end_of_last_record(&data);
+    // Windows cannot shrink a file while it is mapped
+    drop(data);
+
+    if end < len {
+        tracing::warn!(
+            "discarding {} bytes after the last complete journal record",
+            len - end
+        );
+        file.set_len(end as u64)?;
+    }
+    Ok(())
+}
+
+/// The offset just past the last complete record of a journal
+fn end_of_last_record(data: &[u8]) -> usize {
+    let mut end = 0;
+    while let Some(header) = data.get(end..end + 8) {
+        // Concatenated journals repeat the magic number
+        let record_size = if header == JOURNAL_MAGIC_NUMBER_BYTES {
+            0
+        } else if header[..2] == [0, 0] {
+            // The header is filled in after the record has been written
+            break;
+        } else {
+            let mut size = [0u8; 8];
+            size[2..].copy_from_slice(&header[2..]);
+            u64::from_be_bytes(size)
+        };
+        match usize::try_from(record_size)
+            .ok()
+            .and_then(|size| (end + 8).checked_add(size))
+        {
+            Some(next) if next <= data.len() => end = next,
+            _ => break,
+        }
+    }
+    end
 }
 
 impl WritableJournal for LogFileJournalTx {
@@ -597,5 +652,71 @@ mod tests {
             })
         );
         assert_eq!(event6, None);
+    }
+
+    #[tracing_test::traced_test]
+    #[test]
+    pub fn test_append_after_partial_record() {
+        // What is left behind when a process is killed during a write: a
+        // header that was not filled in, a cut off header, or a record that
+        // is shorter than its header says
+        let zero_header = [&[0u8; 8][..], &[7u8; 100]].concat();
+        let short_header = vec![0u8; 3];
+        let short_record = [&[0u8, 6, 0, 0, 0, 0, 1, 0][..], &[7u8; 100]].concat();
+
+        for partial in [zero_header, short_header, short_record] {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let journal = LogFileJournal::new(file.path()).unwrap();
+            journal.write(JournalEntry::PortAddrClearV1).unwrap();
+            drop(journal);
+            let complete_len = std::fs::metadata(file.path()).unwrap().len();
+
+            std::fs::File::options()
+                .append(true)
+                .open(file.path())
+                .unwrap()
+                .write_all(&partial)
+                .unwrap();
+
+            // Reading does not change the file
+            let journal = LogFileJournal::new_readonly(file.path()).unwrap();
+            drop(journal);
+            assert_eq!(
+                std::fs::metadata(file.path()).unwrap().len(),
+                complete_len + partial.len() as u64
+            );
+
+            let journal = LogFileJournal::new(file.path()).unwrap();
+            journal
+                .write(JournalEntry::CreatePipeV1 {
+                    read_fd: 1,
+                    write_fd: 2,
+                })
+                .unwrap();
+            drop(journal);
+
+            let journal = LogFileJournal::new(file.path()).unwrap();
+            let event1 = journal.read().unwrap().map(LogReadResult::into_inner);
+            let event2 = journal.read().unwrap().map(LogReadResult::into_inner);
+            let event3 = journal.read().unwrap().map(LogReadResult::into_inner);
+            assert_eq!(event1, Some(JournalEntry::PortAddrClearV1));
+            assert_eq!(
+                event2,
+                Some(JournalEntry::CreatePipeV1 {
+                    read_fd: 1,
+                    write_fd: 2
+                })
+            );
+            assert_eq!(event3, None);
+        }
+    }
+
+    #[test]
+    pub fn test_other_files_are_not_truncated() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), [0u8; 32]).unwrap();
+
+        assert!(LogFileJournal::new(file.path()).is_err());
+        assert_eq!(std::fs::read(file.path()).unwrap(), [0u8; 32]);
     }
 }

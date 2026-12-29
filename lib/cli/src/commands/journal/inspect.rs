@@ -17,7 +17,7 @@ impl CliCommand for CmdJournalInspect {
     type Output = ();
 
     fn run(self) -> Result<(), anyhow::Error> {
-        let journal = LogFileJournal::new(self.journal_path)?;
+        let journal = LogFileJournal::new_readonly(self.journal_path)?;
         let printer = PrintingJournal::default();
         copy_journal(&journal, &printer)?;
         Ok(())
