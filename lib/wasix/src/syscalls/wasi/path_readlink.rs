@@ -51,21 +51,20 @@ pub fn path_readlink<M: MemorySize>(
         let guard = inode.read();
         if let Kind::Symlink { relative_path, .. } = guard.deref() {
             let rel_path_str = relative_path.to_string_lossy();
-            let buf_len: u64 = buf_len.into();
-            let bytes = rel_path_str.bytes();
-            if bytes.len() as u64 >= buf_len {
-                return Ok(Errno::Overflow);
+            let target_bytes = rel_path_str.as_bytes();
+            let copy_len = usize::try_from(buf_len.into())
+                .map_or(target_bytes.len(), |len| target_bytes.len().min(len));
+            let copy_len_offset = wasi_try_ok!(to_offset::<M>(copy_len));
+
+            let out = wasi_try_mem_ok!(buf.slice(&memory, buf_len));
+            let buf_used_out = wasi_try_mem_ok!(buf_used.slice(&memory, M::ONE));
+            if copy_len > 0 {
+                wasi_try_mem_ok!(
+                    out.subslice(0..copy_len_offset.into())
+                        .write_slice(&target_bytes[..copy_len])
+                );
             }
-            let bytes: Vec<_> = bytes.collect();
-
-            let out =
-                wasi_try_mem_ok!(buf.slice(&memory, wasi_try_ok!(to_offset::<M>(bytes.len()))));
-            wasi_try_mem_ok!(out.write_slice(&bytes));
-            // should we null terminate this?
-
-            let bytes_len: M::Offset =
-                wasi_try_ok!(bytes.len().try_into().map_err(|_| Errno::Overflow));
-            wasi_try_mem_ok!(buf_used.deref(&memory).write(bytes_len));
+            wasi_try_mem_ok!(buf_used_out.write(0, copy_len_offset));
         } else {
             return Ok(Errno::Inval);
         }
