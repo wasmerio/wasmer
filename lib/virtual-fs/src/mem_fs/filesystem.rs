@@ -727,7 +727,8 @@ impl FileSystemInner {
     }
 
     /// Renames the child `name_of_from` of `inode_of_from_parent` to
-    /// `name_of_to` in `inode_of_to_parent`, replacing an existing file there.
+    /// `name_of_to` in `inode_of_to_parent`, replacing an existing file or
+    /// empty directory there.
     fn rename_child(
         &mut self,
         inode_of_from_parent: Inode,
@@ -735,9 +736,8 @@ impl FileSystemInner {
         inode_of_to_parent: Inode,
         name_of_to: OsString,
     ) -> Result<()> {
-        // Find the inode of the dest file if it exists
-        let inode_dest =
-            self.as_parent_get_position_and_inode_of_file(inode_of_to_parent, &name_of_to)?;
+        // Find the inode of the destination if it exists
+        let inode_dest = self.as_parent_get_position_and_inode(inode_of_to_parent, &name_of_to)?;
 
         // Get the child indexes to update in the parent nodes, in
         // addition to the inode of the directory to update.
@@ -752,16 +752,28 @@ impl FileSystemInner {
             }
         };
 
-        if let Some((position, inode_of_file)) = inode_dest {
-            // Unlink the replaced file, keeping its storage alive
-            // while handles to it are still open.
-            match inode_of_file {
-                // Renaming a file onto itself does nothing.
-                InodeResolution::Found(inode_of_file) if inode_of_file == inode => {
+        if let Some((position, inode_dest)) = inode_dest {
+            match inode_dest {
+                // Renaming an entry onto itself does nothing.
+                InodeResolution::Found(inode_dest) if inode_dest == inode => {
                     return Ok(());
                 }
-                InodeResolution::Found(inode_of_file) => {
-                    self.unlink_file_inode(inode_of_to_parent, position, inode_of_file)?;
+                InodeResolution::Found(inode_dest) => {
+                    // Only a directory can replace a directory, and only an empty one.
+                    match (self.storage.get(inode), self.storage.get(inode_dest)) {
+                        (Some(Node::Directory(_)), Some(Node::Directory(dest))) => {
+                            if !dest.children.is_empty() {
+                                return Err(FsError::DirectoryNotEmpty);
+                            }
+                        }
+                        (Some(Node::Directory(_)), _) => return Err(FsError::BaseNotDirectory),
+                        (_, Some(Node::Directory(_))) => return Err(FsError::NotAFile),
+                        _ => {}
+                    }
+
+                    // Unlink the replaced entry, keeping its storage alive
+                    // while handles to it are still open.
+                    self.unlink_file_inode(inode_of_to_parent, position, inode_dest)?;
                 }
                 InodeResolution::Redirect(..) => {
                     return Err(FsError::InvalidInput);
@@ -1662,6 +1674,56 @@ mod test_filesystem {
             Ok(path!(buf "target.txt"))
         );
         assert_eq!(fs.readlink(path!("/renamed")), Err(FsError::EntryNotFound));
+    }
+
+    #[tokio::test]
+    async fn test_rename_onto_directory() {
+        let fs = FileSystem::default();
+
+        for dir in ["/source", "/source/child", "/full", "/full/keep", "/empty"] {
+            fs.create_dir(path!(dir)).unwrap();
+        }
+        fs.new_open_options()
+            .write(true)
+            .create_new(true)
+            .open(path!("/file.txt"))
+            .unwrap();
+
+        assert_eq!(
+            fs.rename(path!("/source"), path!("/full")).await,
+            Err(FsError::DirectoryNotEmpty),
+            "renaming a directory onto a directory that isn't empty",
+        );
+        assert_eq!(
+            fs.rename(path!("/source"), path!("/file.txt")).await,
+            Err(FsError::BaseNotDirectory),
+            "renaming a directory onto a file",
+        );
+        assert_eq!(
+            fs.rename(path!("/file.txt"), path!("/empty")).await,
+            Err(FsError::NotAFile),
+            "renaming a file onto a directory",
+        );
+        for path in ["/source/child", "/full/keep", "/file.txt", "/empty"] {
+            assert!(fs.metadata(path!(path)).is_ok(), "`{path}` is still there");
+        }
+
+        let nodes = fs.inner.read().unwrap().storage.len();
+        assert_eq!(
+            fs.rename(path!("/source"), path!("/empty")).await,
+            Ok(()),
+            "renaming a directory onto an empty directory",
+        );
+        assert!(fs.metadata(path!("/empty/child")).is_ok());
+        assert_eq!(
+            fs.metadata(path!("/source")).err(),
+            Some(FsError::EntryNotFound)
+        );
+        assert_eq!(
+            fs.inner.read().unwrap().storage.len(),
+            nodes - 1,
+            "storage drops the replaced directory"
+        );
     }
 
     #[tokio::test]
