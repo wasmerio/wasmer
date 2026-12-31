@@ -573,6 +573,7 @@ impl From<io::Error> for FsError {
             io::ErrorKind::ConnectionRefused => FsError::ConnectionRefused,
             io::ErrorKind::ConnectionReset => FsError::ConnectionReset,
             io::ErrorKind::CrossesDevices => FsError::CrossesDevices,
+            io::ErrorKind::DirectoryNotEmpty => FsError::DirectoryNotEmpty,
             io::ErrorKind::Interrupted => FsError::Interrupted,
             io::ErrorKind::InvalidData => FsError::InvalidData,
             io::ErrorKind::InvalidInput => FsError::InvalidInput,
@@ -619,7 +620,7 @@ impl From<FsError> for io::Error {
             FsError::InvalidFd => io::ErrorKind::Other,
             FsError::Lock => io::ErrorKind::Other,
             FsError::NoDevice => io::ErrorKind::Other,
-            FsError::DirectoryNotEmpty => io::ErrorKind::Other,
+            FsError::DirectoryNotEmpty => io::ErrorKind::DirectoryNotEmpty,
             FsError::UnknownError => io::ErrorKind::Other,
             FsError::StorageFull => io::ErrorKind::Other,
             FsError::Unsupported => io::ErrorKind::Unsupported,
@@ -781,5 +782,19 @@ impl Iterator for ReadDir {
             return Some(Ok(v));
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_not_empty_io_error_round_trips() {
+        let fs_err = FsError::from(io::Error::from(io::ErrorKind::DirectoryNotEmpty));
+        assert_eq!(fs_err, FsError::DirectoryNotEmpty);
+
+        let io_err = io::Error::from(FsError::DirectoryNotEmpty);
+        assert_eq!(io_err.kind(), io::ErrorKind::DirectoryNotEmpty);
     }
 }

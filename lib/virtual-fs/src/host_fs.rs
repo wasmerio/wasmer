@@ -97,6 +97,35 @@ fn host_root_relative_target(root: &Path, target: PathBuf) -> PathBuf {
     target
 }
 
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_dir())
+        .unwrap_or(false)
+}
+
+fn rename_error_to_fs_error(err: io::Error, from: &Path, to: &Path) -> FsError {
+    let may_be_non_empty_dir = match err.kind() {
+        io::ErrorKind::AlreadyExists => true,
+        #[cfg(target_os = "windows")]
+        io::ErrorKind::PermissionDenied => true,
+        _ => false,
+    };
+
+    if may_be_non_empty_dir
+        && from != to
+        && !to.starts_with(from)
+        && is_real_dir(from)
+        && is_real_dir(to)
+        && fs::read_dir(to)
+            .map(|mut entries| entries.next().is_some())
+            .unwrap_or(false)
+    {
+        return FsError::DirectoryNotEmpty;
+    }
+
+    FsError::from(err)
+}
+
 impl FileSystem {
     pub fn new(handle: Handle, root: impl Into<PathBuf>) -> Result<Self> {
         let root = canonicalize(&root.into())?;
@@ -215,7 +244,7 @@ impl crate::FileSystem for FileSystem {
             if !to_parent.exists() {
                 return Err(FsError::EntryNotFound);
             }
-            fs::rename(&from, &to).map_err(FsError::from)?;
+            fs::rename(&from, &to).map_err(|err| rename_error_to_fs_error(err, &from, &to))?;
             let _ = set_file_mtime(&to, FileTime::now()).map(|_| ());
             Ok(())
         })
@@ -1224,6 +1253,174 @@ mod tests {
             std::fs::read(temp.path().join("source_alias")).unwrap(),
             b"updated",
         );
+    }
+
+    #[tokio::test]
+    async fn test_rename_onto_non_empty_directory_returns_directory_not_empty() {
+        let temp = TempDir::new().unwrap();
+        let fs = FileSystem::new(Handle::current(), temp.path()).unwrap();
+
+        std::fs::create_dir(temp.path().join("source")).unwrap();
+        std::fs::write(temp.path().join("source/src.txt"), b"from").unwrap();
+        std::fs::create_dir(temp.path().join("destination")).unwrap();
+        std::fs::write(temp.path().join("destination/keep.txt"), b"keep").unwrap();
+
+        assert_eq!(
+            fs.rename(Path::new("source"), Path::new("destination"))
+                .await,
+            Err(FsError::DirectoryNotEmpty),
+        );
+        assert_eq!(
+            std::fs::read(temp.path().join("source/src.txt")).unwrap(),
+            b"from",
+        );
+        assert_eq!(
+            std::fs::read(temp.path().join("destination/keep.txt")).unwrap(),
+            b"keep",
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[tokio::test]
+    async fn test_rename_onto_empty_directory_succeeds() {
+        let temp = TempDir::new().unwrap();
+        let fs = FileSystem::new(Handle::current(), temp.path()).unwrap();
+
+        std::fs::create_dir(temp.path().join("empty_src")).unwrap();
+        std::fs::create_dir(temp.path().join("empty_dst")).unwrap();
+        assert_eq!(
+            fs.rename(Path::new("empty_src"), Path::new("empty_dst"))
+                .await,
+            Ok(()),
+        );
+        assert!(!temp.path().join("empty_src").exists());
+        assert!(temp.path().join("empty_dst").is_dir());
+
+        std::fs::create_dir(temp.path().join("source")).unwrap();
+        std::fs::write(temp.path().join("source/child.txt"), b"moved").unwrap();
+        std::fs::create_dir(temp.path().join("destination")).unwrap();
+        assert_eq!(
+            fs.rename(Path::new("source"), Path::new("destination"))
+                .await,
+            Ok(()),
+        );
+        assert!(!temp.path().join("source").exists());
+        assert_eq!(
+            std::fs::read(temp.path().join("destination/child.txt")).unwrap(),
+            b"moved",
+        );
+    }
+
+    #[test]
+    fn test_rename_error_to_fs_error_guards() {
+        let temp = TempDir::new().unwrap();
+        let src_dir = temp.path().join("src_dir");
+        let non_empty_dst = temp.path().join("non_empty_dst");
+        let empty_dst = temp.path().join("empty_dst");
+        let src_file = temp.path().join("src_file");
+        let nested_dst = src_dir.join("nested_dst");
+
+        std::fs::create_dir(&src_dir).unwrap();
+        std::fs::create_dir(&non_empty_dst).unwrap();
+        std::fs::write(non_empty_dst.join("keep.txt"), b"keep").unwrap();
+        std::fs::create_dir(&empty_dst).unwrap();
+        std::fs::write(&src_file, b"file").unwrap();
+        std::fs::create_dir(&nested_dst).unwrap();
+        std::fs::write(nested_dst.join("child.txt"), b"child").unwrap();
+
+        // POSIX filesystems returning EEXIST for non-empty target directory normalize to DirectoryNotEmpty.
+        assert_eq!(
+            super::rename_error_to_fs_error(
+                std::io::Error::from(std::io::ErrorKind::AlreadyExists),
+                &src_dir,
+                &non_empty_dst,
+            ),
+            FsError::DirectoryNotEmpty,
+        );
+
+        // Self-rename and ancestor-into-descendant rename must not be misclassified as DirectoryNotEmpty.
+        assert_eq!(
+            super::rename_error_to_fs_error(
+                std::io::Error::from(std::io::ErrorKind::AlreadyExists),
+                &non_empty_dst,
+                &non_empty_dst,
+            ),
+            FsError::AlreadyExists,
+        );
+        assert_eq!(
+            super::rename_error_to_fs_error(
+                std::io::Error::from(std::io::ErrorKind::AlreadyExists),
+                &src_dir,
+                &nested_dst,
+            ),
+            FsError::AlreadyExists,
+        );
+
+        // Non-directory source or empty target directory must not be misclassified.
+        assert_eq!(
+            super::rename_error_to_fs_error(
+                std::io::Error::from(std::io::ErrorKind::AlreadyExists),
+                &src_file,
+                &non_empty_dst,
+            ),
+            FsError::AlreadyExists,
+        );
+        assert_eq!(
+            super::rename_error_to_fs_error(
+                std::io::Error::from(std::io::ErrorKind::AlreadyExists),
+                &src_dir,
+                &empty_dst,
+            ),
+            FsError::AlreadyExists,
+        );
+
+        // On Unix, real EACCES/EPERM must never be masked as DirectoryNotEmpty.
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(
+            super::rename_error_to_fs_error(
+                std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+                &src_dir,
+                &non_empty_dst,
+            ),
+            FsError::PermissionDenied,
+        );
+
+        // On Windows, PermissionDenied for dir -> non-empty dir normalizes to DirectoryNotEmpty.
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            super::rename_error_to_fs_error(
+                std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+                &src_dir,
+                &non_empty_dst,
+            ),
+            FsError::DirectoryNotEmpty,
+        );
+
+        // Symlinks pointing to directories must not be traversed or misclassified.
+        #[cfg(unix)]
+        {
+            let link_to_non_empty = temp.path().join("link_to_non_empty");
+            let link_to_src = temp.path().join("link_to_src");
+            std::os::unix::fs::symlink(&non_empty_dst, &link_to_non_empty).unwrap();
+            std::os::unix::fs::symlink(&src_dir, &link_to_src).unwrap();
+
+            assert_eq!(
+                super::rename_error_to_fs_error(
+                    std::io::Error::from(std::io::ErrorKind::AlreadyExists),
+                    &src_dir,
+                    &link_to_non_empty,
+                ),
+                FsError::AlreadyExists,
+            );
+            assert_eq!(
+                super::rename_error_to_fs_error(
+                    std::io::Error::from(std::io::ErrorKind::AlreadyExists),
+                    &link_to_src,
+                    &non_empty_dst,
+                ),
+                FsError::AlreadyExists,
+            );
+        }
     }
 
     #[tokio::test]
